@@ -1,0 +1,58 @@
+diff --git a/src/codegen/builders.h b/src/codegen/builders.h
+index 2b5aff9..712a047 100644
+--- a/src/codegen/builders.h
++++ b/src/codegen/builders.h
+@@ -292,6 +292,7 @@ bool build_lwa(BuilderContext& ctx);
+ bool build_lwaux(BuilderContext& ctx);
+ bool build_lwax(BuilderContext& ctx);
+ bool build_lwbrx(BuilderContext& ctx);
++bool build_ldbrx(BuilderContext& ctx);
+ bool build_lwz(BuilderContext& ctx);
+ bool build_lwzu(BuilderContext& ctx);
+ bool build_lwzux(BuilderContext& ctx);
+diff --git a/src/codegen/builders/memory.cpp b/src/codegen/builders/memory.cpp
+index 3dd7fa5..cbd7fe6 100644
+--- a/src/codegen/builders/memory.cpp
++++ b/src/codegen/builders/memory.cpp
+@@ -196,6 +196,15 @@ bool build_ldx(BuilderContext& ctx) {
+   return true;
+ }
+ 
++bool build_ldbrx(BuilderContext& ctx) {
++  ctx.print("\t{}.u64 = __builtin_bswap64({}(", ctx.r(ctx.insn.operands[0]),
++            ctx.mmio_check_x_form() ? "REX_MM_LOAD_U64" : "REX_LOAD_U64");
++  if (ctx.insn.operands[1] != 0)
++    ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
++  ctx.println("{}.u32));", ctx.r(ctx.insn.operands[2]));
++  return true;
++}
++
+ bool build_ldux(BuilderContext& ctx) {
+   emitLoadXFormWithUpdate(ctx, "REX_LOAD_U64");
+   return true;
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+index d74e053..3233eb2 100644
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -1057,7 +1057,8 @@ bool build_vspltish(BuilderContext& ctx) {
+ 
+ bool build_vspltw(BuilderContext& ctx) {
+   // NOTE: accounting for full vector reversal here
+-  uint32_t perm = 3 - ctx.insn.operands[2];
++  // the word is the field's low two bits: vspltw128's field is wider, and some code sets the others
++  uint32_t perm = 3 - (ctx.insn.operands[2] & 3);
+   perm |= (perm << 2) | (perm << 4) | (perm << 6);
+   ctx.println(
+       "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
+diff --git a/src/codegen/instruction_dispatch.cpp b/src/codegen/instruction_dispatch.cpp
+index 016c47d..06bcb64 100644
+--- a/src/codegen/instruction_dispatch.cpp
++++ b/src/codegen/instruction_dispatch.cpp
+@@ -229,6 +229,7 @@ static const std::unordered_map<int, Builder>& GetDispatchTable() {
+       {PPC_INST_LWZUX, build_lwzux},
+       {PPC_INST_LWZX, build_lwzx},
+       {PPC_INST_LWBRX, build_lwbrx},
++      {PPC_INST_LDBRX, build_ldbrx},
+       {PPC_INST_LD, build_ld},
+       {PPC_INST_LDU, build_ldu},
+       {PPC_INST_LDX, build_ldx},

@@ -23,7 +23,7 @@ VK=$REUNDR/build/deps/PS5_Vulkan
 SDK=$VK/.deps/native/ps5-payload-sdk
 OUT=$ROOT/build-ps5
 TITLE=PPSA99072
-VERSION=0.0.1
+VERSION=0.1.2
 JOBS=${JOBS:-$(nproc)}
 HEAPCHECK=${HEAPCHECK:-1}
 export PATH=/usr/lib/llvm-18/bin:$PATH
@@ -83,7 +83,7 @@ if has compile; then
     # this build's ID (commit, + when the tree has changes, and the time): in the log and crash.txt on the console and
     # beside the linked program, so a crash is never read against another build (tools/symbolize-crash.sh checks)
     build_id="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)$(git -C "$ROOT" diff --quiet HEAD 2>/dev/null || echo +)-$(date +%Y%m%d-%H%M%S)"
-    printf '/* written by build-ps5.sh */\nconst char relynch_build_id[] = "%s";\n' "$build_id" > "$OUT/host/build_id.c"
+    printf '/* written by build-ps5.sh */\nconst char relynch_build_id[] = "%s";\nconst char relynch_version[] = "%s";\n' "$build_id" "$VERSION" > "$OUT/host/build_id.c"
     "$SDK/bin/prospero-clang" $host_flags -c "$OUT/host/build_id.c" -o "$OUT/host/build_id.o" || exit 1
     echo "$build_id" > "$OUT/host/build_id.txt"
     echo "compile: build $build_id"

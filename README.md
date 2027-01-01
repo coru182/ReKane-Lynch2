@@ -4,8 +4,8 @@
 PS5 consoles, with the console version's split-screen co-op.**
 
 > [!WARNING]
-> **Work in progress: nothing to play yet.** The PS5 runtime comes from reEye; the game's own recompile is at
-> its first step (see [docs/PORTING.md](docs/PORTING.md)).
+> **Work in progress: nothing to play yet.** The game's code is recompiled, and a Linux test build loads
+> the first level and plays its opening scenes. It builds for the PS5, but hasn't run on one yet (see [docs/PORTING.md](docs/PORTING.md)).
 
 > [!IMPORTANT]
 > **Bring your own files.** The app contains none of the game's files: no XEX, textures, audio or generated code.
@@ -63,9 +63,9 @@ REUNDR=~/reKing/deps/reUndr-ps5 ./setup.sh /path/to/disc-files
 REUNDR=~/reKing/deps/reUndr-ps5 ./build-ps5.sh
 ```
 
-The first `./setup.sh` on this game will almost certainly stop with analysis errors. That is the expected first
-step of a new recompile: [docs/FIRST-CODEGEN.md](docs/FIRST-CODEGEN.md) says how to read `work/codegen.log` and
-answer each error in `game/kl2_config.toml`, then run `./setup.sh` again.
+`./setup.sh` should generate the game's code without analysis errors from the original disc's `default.xex`. With
+another version of it, [docs/FIRST-CODEGEN.md](docs/FIRST-CODEGEN.md) says how to read `work/codegen.log` and answer
+each error in `game/kl2_config.toml`.
 
 While the port is under way, `./build-ps5.sh compile` stops after compiling and writes
 `build-ps5/compile-errors.txt`.

@@ -21,6 +21,7 @@
 
 #include <ps5platform/heap.h>
 
+#include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ui/surface_ps5.h>
@@ -34,9 +35,22 @@ constexpr const char* kDataDir = "/data/relynch";
 constexpr const char* kGameDir = "/data/relynch/game";
 constexpr const char* kUserDir = "/data/relynch/user";
 constexpr const char* kLogFile = "/data/relynch/log.txt";
-// the picture sent to VideoOut: the presenter takes the display mode closest to this
-constexpr uint32_t kOutputWidth = 1920;
-constexpr uint32_t kOutputHeight = 1080;
+}  // namespace
+
+// The picture sent to VideoOut: 16:9 at this height (VideoOut's modes are 2160, 1440 and 1080; the presenter takes
+// the closest, and the PS5 scales it to the TV). The game draws at 1280x720 times resolution_scale (1 by default, set
+// in main; 3 with 2160 is a full 3840x2160 picture).
+REXCVAR_DEFINE_INT32(ps5_output_height, 1080, "UI/Window",
+                     "PS5: height of the picture sent to the TV (2160, 1440 or 1080; 16:9)")
+    .range(720, 2160)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+namespace {
+uint32_t OutputHeight() {
+  const int32_t h = REXCVAR_GET(ps5_output_height);
+  return h >= 720 && h <= 2160 ? uint32_t(h) : 1080u;
+}
+uint32_t OutputWidth() { return OutputHeight() * 16u / 9u; }
 }  // namespace
 
 // ps5/heapcheck_ps5.c: the heap checks (build-ps5.sh HEAPCHECK=1), or calls that do nothing
@@ -46,6 +60,19 @@ extern "C" int relynch_heapcheck_stats(uint64_t* allocations, uint64_t* scans, u
                                      uint64_t* kept_bytes);
 // this build's ID (build-ps5.sh writes it: commit and time), in the log and crash.txt
 extern "C" const char relynch_build_id[];
+extern "C" const char relynch_version[];
+extern "C" int sceKernelSendNotificationRequest(int device, void* request, size_t size, int blocking);
+// a PS5 notification
+extern "C" void relynch_notify(const char* text) {
+  struct {
+    char reserved[45];
+    char message[3075];
+  } note{};
+  std::snprintf(note.message, sizeof note.message, "%s", text);
+  sceKernelSendNotificationRequest(0, &note, sizeof note, 0);
+}
+// faults the runtime's exception handler took (MMIO, the GPU's write watches): patches/rexglue-ps5.patch
+extern "C" uint64_t relynch_exception_count(void);
 
 namespace {
 // how long the heap checks take to record one call stack, in ns (0: the checks are not built in)
@@ -115,7 +142,7 @@ class PS5Window final : public Window {
     // the PS5 has one screen: the window is always full screen, focused, and as large as the output
     OnDesiredFullscreenUpdate(true);
     WindowDestructionReceiver destruction_receiver(this);
-    OnActualSizeUpdate(kOutputWidth, kOutputHeight, destruction_receiver);
+    OnActualSizeUpdate(OutputWidth(), OutputHeight(), destruction_receiver);
     if (destruction_receiver.IsWindowDestroyedOrClosed()) return true;
     OnFocusUpdate(true, destruction_receiver);
     return true;
@@ -149,7 +176,11 @@ class PS5Window final : public Window {
 void PS5WindowedAppContext::RunMainLoop() {
   // every 10 s the log says how many pictures went to the screen, for telling a stall from a black picture
   auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  REXLOG_INFO("reLynch: build {}", relynch_build_id);
+  // the guest clock (mftb) against real time, in the 10 s report: 50 MHz on a 360
+  auto clock_real_start = std::chrono::steady_clock::now();
+  uint64_t clock_guest_start = rex::chrono::Clock::QueryGuestTickCount();
+  uint64_t faults_start = relynch_exception_count();
+  REXLOG_INFO("reLynch: version {}, build {}", relynch_version, relynch_build_id);
   // main started the heap checks before the log file was open
   if (g_heapcheck_stack_ns) {
     REXLOG_INFO("reLynch: heap check on (a call stack takes {} us to record); damage goes to /data/relynch/heapcheck.txt",
@@ -159,6 +190,18 @@ void PS5WindowedAppContext::RunMainLoop() {
     if (std::chrono::steady_clock::now() >= next_report) {
       next_report += std::chrono::seconds(10);
       REXLOG_INFO("reLynch: {} paints in the last 10 s", window_ ? window_->TakePaints() : 0u);
+      {
+        const auto real_now = std::chrono::steady_clock::now();
+        const uint64_t guest_now = rex::chrono::Clock::QueryGuestTickCount();
+        const double seconds = std::chrono::duration<double>(real_now - clock_real_start).count();
+        REXLOG_INFO("reLynch: guest clock {:.2f} MHz (a 360's is 50)",
+                    seconds > 0 ? double(guest_now - clock_guest_start) / seconds / 1e6 : 0.0);
+        clock_real_start = real_now;
+        clock_guest_start = guest_now;
+        const uint64_t faults_now = relynch_exception_count();
+        REXLOG_INFO("reLynch: {} memory faults handled in the last 10 s", faults_now - faults_start);
+        faults_start = faults_now;
+      }
       uint64_t allocations, scans, checked, live, kept;
       if (relynch_heapcheck_stats(&allocations, &scans, &checked, &live, &kept)) {
         REXLOG_INFO("reLynch: heap check: {} allocations, {} live; {} scans, the last of {} blocks; {} MB kept back",
@@ -181,8 +224,8 @@ void PS5WindowedAppContext::RunMainLoop() {
 
 std::unique_ptr<Window> Window::Create(WindowedAppContext& app_context, const std::string_view title,
                                        uint32_t desired_logical_width, uint32_t desired_logical_height) {
-  return std::make_unique<PS5Window>(app_context, title, desired_logical_width ? desired_logical_width : kOutputWidth,
-                                     desired_logical_height ? desired_logical_height : kOutputHeight);
+  return std::make_unique<PS5Window>(app_context, title, desired_logical_width ? desired_logical_width : OutputWidth(),
+                                     desired_logical_height ? desired_logical_height : OutputHeight());
 }
 
 }  // namespace rex::ui
@@ -214,7 +257,7 @@ extern "C" [[noreturn]] void __wrap_abort(void) {
     if (fd >= 0) {
       char line[160];
       // the program's load address, from where main is now and where the link put it (the symbol list's address)
-      int n = snprintf(line, sizeof line, "abort() called\nbuild %s\nmain at %p\nthread %p\n", relynch_build_id,
+      int n = snprintf(line, sizeof line, "abort() called\nversion %s\nbuild %s\nmain at %p\nthread %p\n", relynch_version, relynch_build_id,
                        reinterpret_cast<void*>(&main), reinterpret_cast<void*>(pthread_self()));
       write(fd, line, size_t(n));
       Frames frames{};
@@ -237,6 +280,16 @@ extern "C" [[noreturn]] void __wrap_abort(void) {
   __real_abort();
 }
 
+// For a start that failed: says why, again every 30 s, until the user closes the app. Leaving main instead ends in the
+// console's error screen (a crash while half of the app is taken down), which hides the reason.
+[[noreturn]] static void StopHere(const char* text) {
+  rex::ShutdownLogging();
+  for (;;) {
+    relynch_notify(text);
+    sleep(30);
+  }
+}
+
 extern "C" int main(int argc, char** argv) {
   mkdir(kDataDir, 0777);
   mkdir(kUserDir, 0777);
@@ -247,7 +300,16 @@ extern "C" int main(int argc, char** argv) {
                                            std::string("--user_data_root=") + kUserDir,
                                            std::string("--log_file=") + kLogFile,
                                            // written out every second, so a stall or crash leaves the last lines
-                                           std::string("--log_flush_interval=1")};
+                                           std::string("--log_flush_interval=1"),
+                                           // shaders compile on the GPU thread when first needed (a hitch, then the
+                                           // pipeline cache has them): in the background, frames that need one are
+                                           // dropped, and on the PS5 they stayed dropped (a frozen picture).
+                                           // kl2.toml can still turn it back on.
+                                           std::string("--async_shader_compilation=false"),
+                                           // the game draws its scenes at 1024x600 and its menus at 1280x720, as
+                                           // on the 360, until its speed on the PS5 is known. kl2.toml can raise it
+                                           // (resolution_scale = 2 or 3; 3 is a 4K picture).
+                                           std::string("--resolution_scale=1")};
   for (int i = 1; i < argc; ++i) args_storage.emplace_back(argv[i]);
   std::vector<char*> args;
   for (auto& a : args_storage) args.push_back(a.data());
@@ -256,7 +318,7 @@ extern "C" int main(int argc, char** argv) {
   auto remaining = rex::cvar::Init(int(args.size() - 1), args.data());
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();
-  REXLOG_INFO("reLynch: starting (game files in {}, saves and settings in {})", kGameDir, kUserDir);
+  REXLOG_INFO("reLynch {}: starting (game files in {}, saves and settings in {})", relynch_version, kGameDir, kUserDir);
   {
     uint64_t allocations, scans, checked, live, kept;
     if (relynch_heapcheck_stats(&allocations, &scans, &checked, &live, &kept)) {
@@ -264,6 +326,12 @@ extern "C" int main(int argc, char** argv) {
       g_heapcheck_stack_ns = relynch_heapcheck_start();
       if (!g_heapcheck_stack_ns) g_heapcheck_stack_ns = 1;
     }
+  }
+
+  if (access((std::string(kGameDir) + "/default.xex").c_str(), F_OK) != 0) {
+    REXLOG_ERROR("reLynch: no {}/default.xex: the game's extracted files go in {}", kGameDir, kGameDir);
+    StopHere("reLynch needs the game's extracted files (default.xex and the rest) in /data/relynch/game. Close it, "
+             "copy them and start it again.");
   }
 
   int result;
@@ -282,7 +350,7 @@ extern "C" int main(int argc, char** argv) {
       result = EXIT_SUCCESS;
     } else {
       REXLOG_ERROR("reLynch: the app failed to start (see the lines above)");
-      result = EXIT_FAILURE;
+      StopHere("reLynch couldn't start. /data/relynch/log.txt says why. Close it from the home screen.");
     }
     app->InvokeOnDestroy();
   }

@@ -1,11 +1,14 @@
-# reLynch: what the recompiler has to be told about Kane & Lynch 2's code. Empty to start: the first
-# `./setup.sh` run's "=== ANALYSIS ERRORS ===" (saved to work/codegen.log) says what goes here.
+# reLynch: what the recompiler has to be told about Kane & Lynch 2's code, from the "=== ANALYSIS ERRORS ===" and
+# warnings in work/codegen.log. Functions only reached through pointers are in kl2_functions.toml.
 # docs/FIRST-CODEGEN.md explains each kind of entry.
 
-# Functions the analysis splits or sizes wrongly:
-# [functions]
-# 0x82000000 = { size = 0x40 }
-# 0x82000100 = { name = "kl2_something" }
+# Functions the analysis splits or sizes wrongly (size = bytes; a name alone also makes an address its own function):
+[functions]
+# two leaf functions of two instructions (lwz r3,0(r3); b to an import's thunk), reached only by tail calls
+0x829D4E58 = { size = 0x8 }
+0x829D4E60 = { size = 0x8 }
+# a leaf function with its "return 0" before the branches that use it: the analysis cut it in two
+0x821938E0 = { size = 0x5C }
 
 # Jump tables (switch statements) the analysis can't resolve on its own:
 # [[switch_tables]]
@@ -17,3 +20,25 @@
 # [[invalid_instructions]]
 # data = 0x00000000
 # size = 4
+
+# Script coroutines on host fibers (src/kl2_scripts.cpp):
+[[midasm_hook]]
+address = 0x825B9148
+name = "kl2_script_wait"
+after_instruction = false
+[[midasm_hook]]
+address = 0x825B9088
+name = "kl2_script_end"
+after_instruction = false
+[[midasm_hook]]
+address = 0x825B8B80
+name = "kl2_script_resume"
+registers = ["r3", "r4"]
+after_instruction = false
+
+# Direct3D waits for a late GPU instead of calling it hung (src/kl2_gpu.cpp):
+[[midasm_hook]]
+address = 0x82674D64
+name = "kl2_gpu_late"
+jump_address_on_true = 0x82674D74
+after_instruction = false

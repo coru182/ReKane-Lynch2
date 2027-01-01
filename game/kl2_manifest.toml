@@ -10,9 +10,9 @@ file_path = "assets/default.xex"
 out_directory_path = "generated"
 includes = [
   "kl2_config.toml",
+  "kl2_functions.toml",
 ]
 
-# Not known yet: the game's setjmp / longjmp (the CRT's), once found in the disassembly. Codegen runs without them;
-# without them a longjmp in the game can't be translated (docs/FIRST-CODEGEN.md).
-# setjmp_address = 0x00000000
-# longjmp_address = 0x00000000
+# The C runtime's setjmp (saves f14-f31, r13-r31 and the vector registers to r3) and longjmp (loads them back)
+setjmp_address = 0x82A66600
+longjmp_address = 0x826A1F00
