@@ -1,0 +1,600 @@
+System dialogs a controller can answer, and players 2-4 signed in.
+
+- The game's message boxes showed "?" for every letter (big-endian text read as it was), and nothing on a console could
+  close them: the box stayed up, and as it also holds up the kernel's deferred work, the next level never loaded.
+  Now A accepts, left and right choose, and the game doesn't see the controllers meanwhile. XamShowMessageBoxUIEx
+  is the same box (it returned at once and never completed).
+- Users 1-3 count as signed in while they have a controller, with their own id, name and saves folder. Kane & Lynch 2's
+  split-screen co-op wants two signed-in players.
+
+diff --git a/include/rex/kernel/xam/private.h b/include/rex/kernel/xam/private.h
+index 3df4776..c2e915e 100644
+--- a/include/rex/kernel/xam/private.h
++++ b/include/rex/kernel/xam/private.h
+@@ -19,6 +19,12 @@ namespace xam {
+ 
+ bool xeXamIsUIActive();
+ 
++// reLynch: the signed-in local users, bit 0 = user 0 (xam_input.cpp)
++uint32_t xeXamSignedInUsers();
++inline bool xeXamIsSignedIn(uint32_t user_index) {
++  return user_index == 0 || (user_index < 4 && (xeXamSignedInUsers() >> user_index & 1));
++}
++
+ rex::runtime::Export* RegisterExport_xam(rex::runtime::Export* export_entry);
+ 
+ // Registration functions, one per file.
+diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
+index 1b410b2..0f7e028 100644
+--- a/src/kernel/xam/xam_content.cpp
++++ b/src/kernel/xam/xam_content.cpp
+@@ -29,6 +29,12 @@ namespace xam {
+ using namespace rex::system;
+ using namespace rex::system::xam;
+ 
++// reLynch: whose saves: players 2-4 have their own folder; everything else (0xFE, 0xFF) is player 1's as before
++static uint64_t ContentXuid(uint32_t user_index) {
++  const uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  return user_index < 4 ? xuid + user_index : xuid;
++}
++
+ u32 XamContentGetLicenseMask_entry(mapped_u32 mask_ptr, mapped_void overlapped_ptr) {
+   // Each bit in the mask represents a granted license. Available licenses
+   // seems to vary from game to game, but most appear to use bit 0 to indicate
+@@ -75,7 +81,7 @@ u32 XamContentCreateEnumerator_entry(u32 user_index, u32 device_id, u32 content_
+     *buffer_size_ptr = sizeof(XCONTENT_DATA) * items_per_enumerate;
+   }
+ 
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = ContentXuid(user_index);
+ 
+   auto e = make_object<XStaticEnumerator<XCONTENT_DATA>>(REX_KERNEL_STATE(), items_per_enumerate);
+   auto result = e->Initialize(0xFF, 0xFE, 0x20005, 0x20007, 0);
+@@ -119,7 +125,7 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
+                        u32 content_data_size, u32 flags, mapped_u32 disposition_ptr,
+                        mapped_u32 license_mask_ptr, u32 cache_size, u64 content_size,
+                        mapped_void overlapped_ptr) {
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = ContentXuid(user_index);
+ 
+   XCONTENT_AGGREGATE_DATA content_data;
+   if (content_data_size == sizeof(XCONTENT_DATA)) {
+@@ -295,7 +301,7 @@ u32 XamContentGetCreator_entry(u32 user_index, mapped_void content_data_ptr,
+                                mapped_void overlapped_ptr) {
+   auto result = X_ERROR_SUCCESS;
+ 
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = ContentXuid(user_index);
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   bool content_exists = REX_KERNEL_STATE()->content_manager()->ContentExists(xuid, content_data);
+@@ -330,7 +336,7 @@ u32 XamContentGetThumbnail_entry(u32 user_index, mapped_void content_data_ptr,
+                                  mapped_void overlapped_ptr) {
+   assert_not_null(buffer_size_ptr);
+   uint32_t buffer_size = *buffer_size_ptr;
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = ContentXuid(user_index);
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   // Get thumbnail (if it exists).
+@@ -365,7 +371,7 @@ u32 XamContentGetThumbnail_entry(u32 user_index, mapped_void content_data_ptr,
+ u32 XamContentSetThumbnail_entry(u32 user_index, mapped_void content_data_ptr,
+                                  mapped_void buffer_ptr, u32 buffer_size,
+                                  mapped_void overlapped_ptr) {
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = ContentXuid(user_index);
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   // Buffer is PNG data.
+@@ -383,7 +389,7 @@ u32 XamContentSetThumbnail_entry(u32 user_index, mapped_void content_data_ptr,
+ 
+ u32 XamContentDelete_entry(u32 user_index, mapped_void content_data_ptr,
+                            mapped_void overlapped_ptr) {
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = ContentXuid(user_index);
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   auto result = REX_KERNEL_STATE()->content_manager()->DeleteContent(xuid, content_data);
+diff --git a/src/kernel/xam/xam_input.cpp b/src/kernel/xam/xam_input.cpp
+index 80c3634..f026a69 100644
+--- a/src/kernel/xam/xam_input.cpp
++++ b/src/kernel/xam/xam_input.cpp
+@@ -9,6 +9,10 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
++#include <chrono>
++#include <mutex>
++
+ #include <rex/input/input.h>
+ #include <rex/input/input_system.h>
+ #include <rex/kernel/xam/private.h>
+@@ -38,6 +42,52 @@ rex::input::InputSystem* input_system() {
+   return static_cast<rex::input::InputSystem*>(REX_KERNEL_STATE()->emulator()->input_system());
+ }
+ 
++// reLynch: the local players. User 0 always is signed in; 1-3 are while they have a controller, so split-screen modes
++// that ask for a signed-in second player work. The controllers are asked once a second at most; a change is announced
++// as the 360 does (XN_SYS_SIGNINCHANGED with the mask of signed-in users).
++uint32_t xeXamSignedInUsers() {
++  static std::mutex mutex;
++  static uint32_t mask = 0;
++  static std::chrono::steady_clock::time_point next;
++  uint32_t changed = 0;
++  uint32_t now_mask;
++  {
++    std::lock_guard<std::mutex> lock(mutex);
++    const auto now = std::chrono::steady_clock::now();
++    if (mask && now < next) return mask;
++    next = now + std::chrono::seconds(1);
++    now_mask = 1;
++    for (uint32_t i = 1; i < 4; ++i) {
++      X_INPUT_CAPABILITIES caps{};
++      if (input_system()->GetCapabilities(i, 0, &caps) == X_ERROR_SUCCESS) now_mask |= 1u << i;
++    }
++    if (mask) changed = mask ^ now_mask;
++    mask = now_mask;
++  }
++  if (changed) {
++    REXKRNL_INFO("signed-in users changed: {:X}", now_mask);
++    REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, now_mask);
++  }
++  return now_mask;
++}
++
++// reLynch: while a system dialog is up, the controllers are the dialog's: the game sees them at rest, as on the 360.
++// Afterwards it gets a controller back once its buttons are up, so the press that closed the dialog isn't a second one.
++static std::atomic<bool> held[4] = {};
++static void HideInputFromGame(uint32_t user_index, X_INPUT_STATE* state) {
++  if (user_index >= 4) return;
++  if (xeXamIsUIActive()) {
++    held[user_index] = true;
++  } else if (held[user_index]) {
++    if (!state || !uint16_t(state->gamepad.buttons)) held[user_index] = false;
++  }
++  if (state && held[user_index]) state->gamepad = {};
++}
++
++static bool IsInputHidden(uint32_t user_index) {
++  return xeXamIsUIActive() || (user_index < 4 && held[user_index]);
++}
++
+ void XamResetInactivity_entry() {
+   // Do we need to do anything?
+ }
+@@ -112,7 +162,10 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
+   }
+ 
+   auto* is = input_system();
+-  return is->GetState(actual_user_index, input_state);
++  xeXamSignedInUsers();
++  const X_RESULT result = is->GetState(actual_user_index, input_state);
++  if (result == X_ERROR_SUCCESS) HideInputFromGame(actual_user_index, input_state);
++  return result;
+ }
+ 
+ // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputsetstate(v=vs.85).aspx
+@@ -154,7 +207,8 @@ u32 XamInputGetKeystroke_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_KEYS
+   }
+ 
+   auto* is = input_system();
+-  return is->GetKeystroke(actual_user_index, flags, keystroke);
++  const X_RESULT result = is->GetKeystroke(actual_user_index, flags, keystroke);
++  return result == X_ERROR_SUCCESS && IsInputHidden(actual_user_index) ? X_ERROR_EMPTY : result;
+ }
+ 
+ // Same as non-ex, just takes a pointer to user index.
+@@ -177,6 +231,7 @@ u32 XamInputGetKeystrokeEx_entry(mapped_u32 user_index_ptr, u32 flags,
+ 
+   auto* is = input_system();
+   auto result = is->GetKeystroke(user_index, flags, keystroke);
++  if (result == X_ERROR_SUCCESS && IsInputHidden(user_index)) return X_ERROR_EMPTY;
+   if (XSUCCEEDED(result)) {
+     *user_index_ptr = keystroke->user_index;
+   }
+@@ -188,7 +243,8 @@ i32 XamUserGetDeviceContext_entry(u32 user_index, u32 unk, mapped_u32 out_ptr) {
+   // If this function fails they assume zero, so let's fail AND
+   // set zero just to be safe.
+   *out_ptr = 0;
+-  if (!user_index || (user_index & 0xFF) == 0xFF) {
++  if (!user_index || (user_index & 0xFF) == 0xFF ||
++      (user_index < 4 && (xeXamSignedInUsers() >> user_index & 1))) {
+     return X_E_SUCCESS;
+   } else {
+     return X_E_DEVICE_NOT_CONNECTED;
+diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
+index edb3b3d..3136c79 100644
+--- a/src/kernel/xam/xam_ui.cpp
++++ b/src/kernel/xam/xam_ui.cpp
+@@ -9,6 +9,11 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
++#include <cmath>
++
++#include <rex/input/input.h>
++#include <rex/input/input_system.h>
+ #include <rex/logging.h>
+ #include <rex/runtime.h>
+ #include <rex/string.h>
+@@ -209,6 +214,33 @@ u32 XamIsUIActive_entry() {
+   return xeXamIsUIActive();
+ }
+ 
++// reLynch: the system dialogs answer to the controllers (on a console nothing else can close them, and the game waits
++// behind them for ever). Gives the buttons pressed since the last call, on any controller; what was already down when
++// the dialog came up doesn't count.
++class DialogPads {
++ public:
++  uint16_t Pressed() {
++    auto* input = static_cast<rex::input::InputSystem*>(REX_KERNEL_STATE()->emulator()->input_system());
++    uint16_t pressed = 0;
++    for (uint32_t i = 0; input && i < 4; ++i) {
++      rex::input::X_INPUT_STATE state{};
++      const bool connected = input->GetState(i, &state) == X_ERROR_SUCCESS;
++      const uint16_t buttons = connected ? uint16_t(state.gamepad.buttons) : uint16_t(0);
++      pressed |= buttons & ~last_[i];
++      last_[i] = buttons;
++    }
++    return pressed;
++  }
++
++ private:
++  uint16_t last_[4] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
++};
++
++// The font is made for a desk: about 24 lines of text on a TV's height would do, so scale it with the picture.
++static void ScaleDialogForScreen(const ImGuiIO& io) {
++  ImGui::SetWindowFontScale(std::max(1.0f, std::floor(io.DisplaySize.y / 360.0f)));
++}
++
+ class MessageBoxDialog : public XamDialog {
+  public:
+   MessageBoxDialog(rex::ui::ImGuiDrawer* imgui_drawer, std::string title, std::string description,
+@@ -218,7 +250,8 @@ class MessageBoxDialog : public XamDialog {
+         description_(description),
+         buttons_(std::move(buttons)),
+         default_button_(default_button),
+-        chosen_button_(default_button) {
++        chosen_button_(default_button),
++        selected_(default_button) {
+     if (!title_.size()) {
+       title_ = "Message Box";
+     }
+@@ -233,18 +266,36 @@ class MessageBoxDialog : public XamDialog {
+       has_opened_ = true;
+       first_draw = true;
+     }
++    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
++                            ImVec2(0.5f, 0.5f));
+     if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
++      ScaleDialogForScreen(io);
+       if (description_.size()) {
+-        ImGui::Text("%s", description_.c_str());
++        ImGui::PushTextWrapPos(io.DisplaySize.x * 0.6f);
++        ImGui::TextUnformatted(description_.c_str());
++        ImGui::PopTextWrapPos();
+       }
+       if (first_draw) {
+         ImGui::SetKeyboardFocusHere();
+       }
++      // left and right choose, A presses; B is the answer of a box with one button
++      const uint16_t pressed = pads_.Pressed();
++      const uint32_t last = buttons_.empty() ? 0 : uint32_t(buttons_.size() - 1);
++      selected_ = std::min(selected_, last);
++      if ((pressed & rex::input::X_INPUT_GAMEPAD_DPAD_LEFT) && selected_ > 0) --selected_;
++      if ((pressed & rex::input::X_INPUT_GAMEPAD_DPAD_RIGHT) && selected_ < last) ++selected_;
++      const bool accept = (pressed & rex::input::X_INPUT_GAMEPAD_A) ||
++                          (last == 0 && (pressed & rex::input::X_INPUT_GAMEPAD_B));
+       for (size_t i = 0; i < buttons_.size(); ++i) {
+-        if (ImGui::Button(buttons_[i].c_str())) {
++        const bool selected = i == selected_;
++        if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
++        const bool clicked = ImGui::Button(buttons_[i].c_str());
++        if (selected) ImGui::PopStyleColor();
++        if (clicked || (selected && accept)) {
+           chosen_button_ = static_cast<uint32_t>(i);
+           ImGui::CloseCurrentPopup();
+           Close();
++          break;
+         }
+         ImGui::SameLine();
+       }
+@@ -263,8 +314,17 @@ class MessageBoxDialog : public XamDialog {
+   std::vector<std::string> buttons_;
+   uint32_t default_button_ = 0;
+   uint32_t chosen_button_ = 0;
++  uint32_t selected_ = 0;
++  DialogPads pads_;
+ };
+ 
++// reLynch: the game's text is big-endian (read as it was, every letter showed as "?")
++static std::string GuestText(mapped_wstring text) {
++  if (!text) return {};
++  return rex::string::to_utf8(rex::memory::load_and_swap<std::u16string>(
++      REX_KERNEL_MEMORY()->TranslateVirtual(text.guest_address())));
++}
++
+ // https://www.se7ensins.com/forums/threads/working-xshowmessageboxui.844116/
+ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_wstring text_ptr,
+                               u32 button_count, mapped_u32 button_ptrs, u32 active_button,
+@@ -276,11 +336,14 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
+       result_ptr.guest_address(), overlapped.guest_address());
+   std::string title;
+   if (title_ptr) {
+-    title = rex::string::to_utf8(title_ptr.value());
++    title = GuestText(title_ptr);
+   } else {
+     title = "";  // TODO(gibbed): default title based on flags?
+   }
+ 
++  const std::string text = GuestText(text_ptr);
++  REXKRNL_INFO("message box: \"{}\": \"{}\"", title, text);
++
+   std::vector<std::string> buttons;
+   for (uint32_t i = 0; i < button_count; ++i) {
+     uint32_t button_ptr = button_ptrs[i];
+@@ -321,7 +384,7 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
+     ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
+     if (imgui_drawer) {
+       result = xeXamDispatchDialog<MessageBoxDialog>(
+-          new MessageBoxDialog(imgui_drawer, title, rex::string::to_utf8(text_ptr.value()), buttons,
++          new MessageBoxDialog(imgui_drawer, title, text, buttons,
+                                active_button),
+           close, overlapped.guest_address());
+     } else {
+@@ -369,7 +432,10 @@ class KeyboardInputDialog : public XamDialog {
+       has_opened_ = true;
+       first_draw = true;
+     }
++    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
++                            ImVec2(0.5f, 0.5f));
+     if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
++      ScaleDialogForScreen(io);
+       if (description_.size()) {
+         ImGui::TextWrapped("%s", description_.c_str());
+       }
+@@ -383,14 +449,16 @@ class KeyboardInputDialog : public XamDialog {
+         ImGui::CloseCurrentPopup();
+         Close();
+       }
+-      if (ImGui::Button("OK")) {
++      // no typing with a controller: A takes the text as it is, B cancels
++      const uint16_t pressed = pads_.Pressed();
++      if (ImGui::Button("OK") || (pressed & rex::input::X_INPUT_GAMEPAD_A)) {
+         text_ = std::string(text_buffer_.data(), text_buffer_.size());
+         cancelled_ = false;
+         ImGui::CloseCurrentPopup();
+         Close();
+       }
+       ImGui::SameLine();
+-      if (ImGui::Button("Cancel")) {
++      if (ImGui::Button("Cancel") || (pressed & rex::input::X_INPUT_GAMEPAD_B)) {
+         text_ = "";
+         cancelled_ = true;
+         ImGui::CloseCurrentPopup();
+@@ -412,6 +480,7 @@ class KeyboardInputDialog : public XamDialog {
+   std::vector<char> text_buffer_;
+   std::string text_ = "";
+   bool cancelled_ = true;
++  DialogPads pads_;
+ };
+ 
+ // https://www.se7ensins.com/forums/threads/release-how-to-use-xshowkeyboardui-release.906568/
+@@ -547,14 +616,13 @@ u32 XamShowCommunitySessionsUI_entry(u32 r3, u32 r4) {
+   return X_ERROR_FUNCTION_FAILED;
+ }
+ 
+-uint32_t XamShowMessageBoxUIEx_entry() {
+-  // TODO(tomc): implement properly
+-  static bool warned = false;
+-  if (!warned) {
+-    REXKRNL_WARN("[STUB] XamShowMessageBoxUIEx - not implemented");
+-    warned = true;
+-  }
+-  return 0;
++// reLynch: the same box with one more argument, which isn't used (it returned success without ever completing)
++u32 XamShowMessageBoxUIEx_entry(u32 user_index, mapped_wstring title_ptr, mapped_wstring text_ptr,
++                                u32 button_count, mapped_u32 button_ptrs, u32 active_button,
++                                u32 flags, u32 unknown, mapped_u32 result_ptr,
++                                mapped_void overlapped) {
++  return XamShowMessageBoxUI_entry(user_index, title_ptr, text_ptr, button_count, button_ptrs,
++                                   active_button, flags, result_ptr, overlapped);
+ }
+ 
+ }  // namespace xam
+diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
+index a016440..f38c945 100644
+--- a/src/kernel/xam/xam_user.cpp
++++ b/src/kernel/xam/xam_user.cpp
+@@ -13,6 +13,7 @@
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
+ #include <cstring>
++#include <string>
+ 
+ #include <rex/cvar.h>
+ #include <rex/kernel/xam/private.h>
+@@ -36,6 +37,15 @@ namespace xam {
+ using namespace rex::system;
+ using namespace rex::system::xam;
+ 
++// reLynch: players 2-4 (signed in while they have a controller, xam_input.cpp): their own id and name
++static uint64_t UserXuid(uint32_t user_index) {
++  return REX_KERNEL_STATE()->user_profile()->xuid() + user_index;
++}
++static std::string UserName(uint32_t user_index) {
++  return user_index ? "Player " + std::to_string(user_index + 1)
++                    : REX_KERNEL_STATE()->user_profile()->name();
++}
++
+ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+   assert_true(type_mask == 1 || type_mask == 2 || type_mask == 3 || type_mask == 4 ||
+               type_mask == 7);
+@@ -45,16 +55,16 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+   uint32_t result = X_E_NO_SUCH_USER;
+   uint64_t xuid = 0;
+   if (user_index < 4) {
+-    if (user_index == 0) {
++    if (xeXamIsSignedIn(user_index)) {
+       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+       auto type = user_profile->type() & type_mask;
+       if (type & (2 | 4)) {
+         // maybe online profile?
+-        xuid = user_profile->xuid();
++        xuid = UserXuid(user_index);
+         result = X_E_SUCCESS;
+       } else if (type & 1) {
+         // maybe offline profile?
+-        xuid = user_profile->xuid();
++        xuid = UserXuid(user_index);
+         result = X_E_SUCCESS;
+       }
+     }
+@@ -68,7 +78,7 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+ u32 XamUserGetSigninState_entry(u32 user_index) {
+   uint32_t signin_state = 0;
+   if (user_index < 4) {
+-    if (user_index == 0) {
++    if (xeXamIsSignedIn(user_index)) {
+       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+       signin_state = user_profile->signin_state();
+     }
+@@ -92,14 +102,14 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
+   }
+ 
+   std::memset(info, 0, sizeof(X_USER_SIGNIN_INFO));
+-  if (user_index) {
++  if (!xeXamIsSignedIn(user_index)) {
+     return X_E_NO_SUCH_USER;
+   }
+ 
+   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-  info->xuid = user_profile->xuid();
++  info->xuid = UserXuid(user_index);
+   info->signin_state = user_profile->signin_state();
+-  rex::string::util_copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
++  rex::string::util_copy_truncating(info->name, UserName(user_index), rex::countof(info->name));
+   return X_E_SUCCESS;
+ }
+ 
+@@ -108,12 +118,11 @@ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
+     return X_E_INVALIDARG;
+   }
+ 
+-  if (user_index) {
++  if (!xeXamIsSignedIn(user_index)) {
+     return X_E_NO_SUCH_USER;
+   }
+ 
+-  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-  const auto& user_name = user_profile->name();
++  const auto user_name = UserName(user_index);
+   rex::string::util_copy_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
+   return X_E_SUCCESS;
+ }
+@@ -123,7 +132,7 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
+     return X_E_INVALIDARG;
+   }
+ 
+-  if (user_index) {
++  if (!xeXamIsSignedIn(user_index)) {
+     return X_E_NO_SUCH_USER;
+   }
+ 
+@@ -131,8 +140,7 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
+     return X_E_INVALIDARG;
+   }
+ 
+-  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-  auto user_name = rex::string::to_utf16(user_profile->name());
++  auto user_name = rex::string::to_utf16(UserName(user_index));
+   rex::string::util_copy_and_swap_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
+   return X_E_SUCCESS;
+ }
+@@ -211,8 +219,8 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+   // Title ID = 0 means us.
+   // 0xfffe07d1 = profile?
+ 
+-  if (!xuids && user_index) {
+-    // Only support user 0.
++  if (!xuids && !xeXamIsSignedIn(user_index)) {
++    // Only support signed-in users.
+     if (overlapped) {
+       REX_KERNEL_STATE()->CompleteOverlappedImmediate(
+           REX_KERNEL_MEMORY()->HostToGuestVirtual(overlapped), X_ERROR_NO_SUCH_USER);
+@@ -264,7 +272,7 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+     std::memset(out_setting, 0, sizeof(X_USER_PROFILE_SETTING));
+     out_setting->from = !setting || !setting->is_set ? 0 : setting->is_title_specific() ? 2 : 1;
+     if (xuids) {
+-      out_setting->xuid = user_profile->xuid();
++      out_setting->xuid = xuids[0];
+     } else {
+       out_setting->user_index = static_cast<uint32_t>(user_index);
+     }
+@@ -308,8 +316,17 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
+     return X_ERROR_INVALID_PARAMETER;
+   }
+ 
++  if (user_index && xeXamIsSignedIn(user_index)) {
++    // reLynch: players 2-4 have player 1's settings; theirs aren't kept, so player 1's stay as they are
++    if (overlapped) {
++      REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped.guest_address(), X_ERROR_SUCCESS);
++      return X_ERROR_IO_PENDING;
++    }
++    return X_ERROR_SUCCESS;
++  }
++
+   if (user_index) {
+-    // Only support user 0.
++    // Only support signed-in users.
+     if (overlapped) {
+       REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped.guest_address(),
+                                                       X_ERROR_NO_SUCH_USER);
+@@ -377,7 +394,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value)
+       return X_ERROR_INVALID_PARAMETER;
+     }
+ 
+-    if (user_index) {
++    if (!xeXamIsSignedIn(user_index)) {
+       return X_ERROR_NO_SUCH_USER;
+     }
+   }
+@@ -388,7 +405,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value)
+ }
+ 
+ u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, mapped_u32 out_flags) {
+-  if (user_index) {
++  if (!xeXamIsSignedIn(user_index)) {
+     return X_ERROR_NO_SUCH_USER;
+   }
+ 
+@@ -399,7 +416,7 @@ u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, mapped_u32 out_flags
+ 
+ u32 XamUserContentRestrictionGetRating_entry(u32 user_index, u32 unk1, mapped_u32 out_unk2,
+                                              mapped_u32 out_unk3) {
+-  if (user_index) {
++  if (!xeXamIsSignedIn(user_index)) {
+     return X_ERROR_NO_SUCH_USER;
+   }
+ 
+@@ -430,7 +447,7 @@ u32 XamUserGetMembershipTier_entry(u32 user_index) {
+   if (user_index >= 4) {
+     return X_ERROR_INVALID_PARAMETER;
+   }
+-  if (user_index) {
++  if (!xeXamIsSignedIn(user_index)) {
+     return X_ERROR_NO_SUCH_USER;
+   }
+   return 6 /* 6 appears to be Gold */;
+@@ -481,7 +498,7 @@ u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask) {
+   // To fix game modes that display a 4 profile signin UI (even if playing
+   // alone):
+   // XN_SYS_SIGNINCHANGED
+-  REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, 1);
++  REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, xeXamSignedInUsers());
+   // Games seem to sit and loop until we trigger this notification:
+   // XN_SYS_UI (off)
+   REX_KERNEL_STATE()->BroadcastNotification(0x00000009, 0);

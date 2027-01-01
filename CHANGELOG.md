@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Split-screen co-op starts:** player 2 counts as signed in as soon as their controller is there
+  (`patches/rexglue-zz-dialogs-players.patch`). The game said "You need two signed in players".
+- The game's message boxes can be read (every letter was a "?") and answered with a controller: Cross accepts, left and
+  right choose. One that stayed open also held up the next level's loading.
+- The Achievements menu crashed: the recompiler took 1 of a jump table's 13 entries (`patches/rexglue-recompiler.patch`).
 - The recompiler gets through the whole of `default.xex` (title ID 534307F8, no title update), and the generated code
   compiles. Built for Linux, the game boots to its main menu with the right picture, and the
   first level loads and plays its opening scenes. It builds for the PS5 too, but hasn't run on one yet.

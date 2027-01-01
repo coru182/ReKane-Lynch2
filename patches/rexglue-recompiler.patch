@@ -44,6 +44,37 @@ index d74e053..3233eb2 100644
    perm |= (perm << 2) | (perm << 4) | (perm << 6);
    ctx.println(
        "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
+diff --git a/src/codegen/function_scanner.cpp b/src/codegen/function_scanner.cpp
+index 05fb6bf..747ca5c 100644
+--- a/src/codegen/function_scanner.cpp
++++ b/src/codegen/function_scanner.cpp
+@@ -1676,6 +1676,9 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
+ 
+   // Find bounds
+   auto bounds = scanForBounds(decoded, bctrAddr, containingRegion, finalIndexReg, funcStart);
++  // reLynch: a compare with 0 above the switch is a test of something else that was in the register, not a bound (no
++  // compiler makes a table for one case). Kane & Lynch 2's 0x8241E6E8 got 1 of its 13 cases, and crashed on the others.
++  if (bounds.maxEntries <= 1) bounds.found = false;
+   // If bounds not found (e.g., state machine pattern with forward bounds check),
+   // use max entries and let the validation loop determine actual table size
+   uint32_t entryCount = bounds.found ? bounds.maxEntries : kMaxTableEntries;
+@@ -1777,6 +1780,16 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
+       break;
+     }
+ 
++    // reLynch: for a case that can't happen the compiler writes the function's end, where the next function starts
++    // (mflr r12). That isn't this function's code.
++    if (target == funcEnd) {
++      auto next = decoded.read<uint32_t>(target);
++      if (next && *next == 0x7D8802A6) {
++        jt.targets.push_back(0);  // sentinel, handled in codegen as __builtin_trap()
++        continue;
++      }
++    }
++
+     // Validate target points to valid code, not null padding
+     // TODO(tomc): look into this more. what is the expected behavior when the processor executes
+     // a null instruction.
 diff --git a/src/codegen/instruction_dispatch.cpp b/src/codegen/instruction_dispatch.cpp
 index 016c47d..06bcb64 100644
 --- a/src/codegen/instruction_dispatch.cpp
