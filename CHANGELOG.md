@@ -7,6 +7,7 @@
   first level loads and plays its opening scenes. It builds for the PS5 too, but hasn't run on one yet.
 - `patches/rexglue-ps5.patch`: when one of the game's threads was cleaned up by another, the other lost its own fiber and the
   game crashed (a minute into the first level's gameplay).
+- PS5: started without the game's files, the app says where they go instead of crashing.
 - `game/src/kl2_gpu.cpp`: Direct3D waits for a late GPU. It called the GPU hung after 5 seconds and never drew again.
 - `game/src/kl2_scripts.cpp`: the game's script coroutines run on host fibers; loading a level crashed without it.
 - From reEye: the fix for suspended threads that never started (the game stayed at "Buffering"), the guest clock, the

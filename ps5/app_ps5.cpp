@@ -280,6 +280,16 @@ extern "C" [[noreturn]] void __wrap_abort(void) {
   __real_abort();
 }
 
+// For a start that failed: says why, again every 30 s, until the user closes the app. Leaving main instead ends in the
+// console's error screen (a crash while half of the app is taken down), which hides the reason.
+[[noreturn]] static void StopHere(const char* text) {
+  rex::ShutdownLogging();
+  for (;;) {
+    relynch_notify(text);
+    sleep(30);
+  }
+}
+
 extern "C" int main(int argc, char** argv) {
   mkdir(kDataDir, 0777);
   mkdir(kUserDir, 0777);
@@ -318,6 +328,12 @@ extern "C" int main(int argc, char** argv) {
     }
   }
 
+  if (access((std::string(kGameDir) + "/default.xex").c_str(), F_OK) != 0) {
+    REXLOG_ERROR("reLynch: no {}/default.xex: the game's extracted files go in {}", kGameDir, kGameDir);
+    StopHere("reLynch needs the game's extracted files (default.xex and the rest) in /data/relynch/game. Close it, "
+             "copy them and start it again.");
+  }
+
   int result;
   {
     rex::ui::PS5WindowedAppContext app_context;
@@ -334,8 +350,7 @@ extern "C" int main(int argc, char** argv) {
       result = EXIT_SUCCESS;
     } else {
       REXLOG_ERROR("reLynch: the app failed to start (see the lines above)");
-      relynch_notify("reLynch couldn't start. /data/relynch/log.txt says why.");
-      result = EXIT_FAILURE;
+      StopHere("reLynch couldn't start. /data/relynch/log.txt says why. Close it from the home screen.");
     }
     app->InvokeOnDestroy();
   }
