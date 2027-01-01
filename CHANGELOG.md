@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Faster on the PS5, not measured there yet** (`patches/rexglue-zzz-speed.patch`, `ps5/clock_ps5.c`): the heap checks are
+  out of the build, threads that wait sleep instead of polling, the clock is read without a system call, and the GPU
+  thread makes fewer allocations and submissions.
+- The game's film grain is at 35%. `film_grain` in `kl2.toml` sets it, from 0 to 1 (the original's).
+- PS5: two "reLynch perf" lines in the log every 10 s say where a frame's time goes.
 - **Split-screen co-op starts:** player 2 counts as signed in as soon as their controller is there
   (`patches/rexglue-zz-dialogs-players.patch`). The game said "You need two signed in players".
 - The game's message boxes can be read (every letter was a "?") and answered with a controller: Cross accepts, left and

@@ -9,8 +9,8 @@
 #                  and name.txt, the name under the tile
 #   deps/          reUndr-ps5's PS5 toolchain (PayloadSDK, RADV, the packaging tool), as reKing uses it
 # Stages: ./build-ps5.sh [compile] [link] [package]  (all three when none is named). JOBS=<n> compiles n at a time.
-# HEAPCHECK=1 (the default for now) builds in ps5/heapcheck_ps5.c's heap checks, which find what damages the heap
-# and write it to /data/relynch/heapcheck.txt on the console; HEAPCHECK=0 leaves them out (faster, less memory).
+# HEAPCHECK=1 builds in ps5/heapcheck_ps5.c's heap checks, which find what damages the heap
+# and write it to /data/relynch/heapcheck.txt on the console; the default, 0, leaves them out (they slow every allocation down).
 #
 # STATUS: work in progress. The compile stage builds ReXGlue and the game with the PS5 compiler and keeps going past
 # errors, so build-ps5/compile-errors.txt lists every source the port still has to change (docs/PORTING.md).
@@ -24,9 +24,9 @@ VK=$REUNDR/build/deps/PS5_Vulkan
 SDK=$VK/.deps/native/ps5-payload-sdk
 OUT=$ROOT/build-ps5
 TITLE=PPSA99072
-VERSION=0.1.4
+VERSION=0.1.5
 JOBS=${JOBS:-$(nproc)}
-HEAPCHECK=${HEAPCHECK:-1}
+HEAPCHECK=${HEAPCHECK:-0}
 export PATH=/usr/lib/llvm-18/bin:$PATH
 # the SDK's prospero-* wrappers pick the newest LLVM installed (clang 20 is there for the ReXGlue CLI): keep them on
 # LLVM 18, the toolchain everything here is built with

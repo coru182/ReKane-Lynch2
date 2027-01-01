@@ -47,7 +47,7 @@ thread_local std::vector<Script*> idle;                      // fibers of script
 void FiberMain(void* arg) {
   auto* s = static_cast<Script*>(arg);
   for (;;) {
-    if (setjmp(s->top) == 0) __imp__sub_825B8F40(*s->ctx, s->base);
+    if (REX_SETJMP(s->top) == 0) __imp__sub_825B8F40(*s->ctx, s->base);
     // here after the script's end, or to drop a script that waited when its buffer went to a new one
     if (s->restart) {
       s->restart = false;
@@ -102,12 +102,12 @@ void sub_825B8F40(PPCContext& ctx, uint8_t* base) {
 void kl2_script_wait() {
   Script* s = current;
   Fiber::SwitchTo(s->back);
-  if (s->restart) longjmp(s->top, 1);
+  if (s->restart) REX_LONGJMP(s->top, 1);
   ppc_longjmp(s->buffer, s->resume_value);
 }
 
 // 0x825B9088, in place of an ending script's longjmp to the scheduler
-void kl2_script_end() { longjmp(current->top, 1); }
+void kl2_script_end() { REX_LONGJMP(current->top, 1); }
 
 // 0x825B8B80, in place of the scheduler's longjmp into a waiting script (r3 = its buffer, r4 = the value)
 void kl2_script_resume(PPCRegister& r3, PPCRegister& r4) {

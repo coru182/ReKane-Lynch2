@@ -25,6 +25,7 @@
 #include <ps5platform/heap.h>
 
 #include <rex/chrono/clock.h>
+#include <rex/graphics/relynch_perf.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ui/surface_ps5.h>
@@ -187,6 +188,38 @@ class PS5Window final : public Window {
   int splash_tries_ = 60;
 };
 
+// The last 10 s of the GPU command thread and the GPU, per frame (patches/rexglue-perf.patch): tells a frame rate held
+// back by the game's own code (the GPU thread idle), by the command thread or by the GPU.
+static void ReportPerf() {
+  auto& c = rex::graphics::relynch_perf::g_counters;
+  const auto take = [](auto& counter) { return counter.exchange(0, std::memory_order_relaxed); };
+  static uint64_t last = rex::graphics::relynch_perf::Now();
+  const uint64_t now = rex::graphics::relynch_perf::Now();
+  const double seconds = double(now - last) / 1e9;
+  last = now;
+  const uint32_t swaps = take(c.swaps), pipelines = take(c.pipelines), gpu_samples = take(c.gpu_samples);
+  const double frames = swaps ? double(swaps) : 1.0;
+  const auto ms = [&](auto& counter) { return double(take(counter)) / 1e6 / frames; };
+  const auto each = [&](auto& counter) { return double(take(counter)) / frames; };
+  const double idle = ms(c.idle_ns), throttle = ms(c.throttle_ns), vblank = ms(c.reg_wait_ns), fence = ms(c.fence_ns);
+  const double pipeline_ms = double(take(c.pipeline_ns)) / 1e6, gpu = ms(c.gpu_ns), query = ms(c.query_ns);
+  const double draw = ms(c.draw_ns), bind = ms(c.bind_ns), copy = ms(c.copy_ns), record = ms(c.record_ns);
+  const double submit = ms(c.submit_ns), swap = ms(c.swap_ns);
+  const double draws = each(c.draws), copies = each(c.copies), submissions = each(c.submissions);
+  const double queries = each(c.queries), drains = each(c.drains), written = each(c.set_writes);
+  take(c.set_reuses);
+  REXLOG_INFO(
+      "reLynch perf: {:.1f} frames a second | ms per frame: GPU {}, GPU thread's waits: for the game {:.1f}, throttle "
+      "{:.1f}, registers {:.1f}, GPU {:.1f} | {} pipelines built in {:.0f} ms",
+      seconds > 0 ? double(swaps) / seconds : 0.0, gpu_samples ? fmt::format("{:.1f}", gpu) : std::string("?"), idle,
+      throttle, vblank, fence, pipelines, pipeline_ms);
+  REXLOG_INFO(
+      "reLynch perf: GPU thread's work, ms per frame: draws {:.1f} (bindings {:.1f}), copies {:.1f}, queries {:.1f}, "
+      "recording {:.1f}, submits {:.1f}, swap {:.1f} | per frame: {:.0f} draws, {:.0f} copies, {:.1f} submits, {:.1f} "
+      "queries, {:.0f} drains, {:.0f} texture sets",
+      draw, bind, copy, query, record, submit, swap, draws, copies, submissions, queries, drains, written);
+}
+
 void PS5WindowedAppContext::RunMainLoop() {
   // every 10 s the log says how many pictures went to the screen, for telling a stall from a black picture
   auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -216,6 +249,7 @@ void PS5WindowedAppContext::RunMainLoop() {
         REXLOG_INFO("reLynch: {} memory faults handled in the last 10 s", faults_now - faults_start);
         faults_start = faults_now;
       }
+      ReportPerf();
       uint64_t allocations, scans, checked, live, kept;
       if (relynch_heapcheck_stats(&allocations, &scans, &checked, &live, &kept)) {
         REXLOG_INFO("reLynch: heap check: {} allocations, {} live; {} scans, the last of {} blocks; {} MB kept back",

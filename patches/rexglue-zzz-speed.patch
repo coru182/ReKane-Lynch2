@@ -1,0 +1,845 @@
+Less work per frame and per second, for the PS5, where a system call costs about 20 us (reLynch): waits for several
+objects and alertable waits sleep instead of polling every ms, the timer thread sleeps until a timer is due, no
+allocations in the GPU thread's per-draw paths, fewer submissions, no GoldenEye throttle, guest setjmp without the signal
+mask. Also film_grain, the strength of the game's own film grain.
+
+diff --git a/include/rex/graphics/relynch_perf.h b/include/rex/graphics/relynch_perf.h
+--- a/include/rex/graphics/relynch_perf.h
++++ b/include/rex/graphics/relynch_perf.h
+@@ -42,6 +42,7 @@
+   // the GPU's own time, from timestamps around each submission
+   std::atomic<uint64_t> gpu_ns{0};
+   std::atomic<uint32_t> gpu_samples{0};  // submissions measured (0 = no GPU time)
++  std::atomic<uint32_t> swaps{0};        // frames
+   std::atomic<uint32_t> drains{0};
+   std::atomic<uint32_t> draws{0};
+   std::atomic<uint32_t> copies{0};
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -841,6 +841,7 @@
+   // reLynch: the textures and samplers in the current texture sets, vertex and pixel (vulkan_reuse_texture_sets).
+   std::vector<VkDescriptorImageInfo> relynch_texture_set_infos_[2];
+   uint32_t relynch_draw_sample_ = 0;  // which draws are timed, for the log's perf line
++  uint32_t relynch_submission_draws_ = 0;  // draws in the open submission
+   static_assert(SpirvShaderTranslator::kDescriptorSetCount <=
+                     sizeof(current_graphics_descriptor_set_values_up_to_date_) * CHAR_BIT,
+                 "Bit fields storing descriptor set validity must be large enough");
+diff --git a/resources/templates/codegen/init_h.inja b/resources/templates/codegen/init_h.inja
+--- a/resources/templates/codegen/init_h.inja
++++ b/resources/templates/codegen/init_h.inja
+@@ -249,13 +249,21 @@
+   return map;
+ }
+ 
+-#define ppc_setjmp(guest_buf_addr) (setjmp(::get_jmp_buf_map()[(guest_buf_addr)]))
++// _setjmp and _longjmp: without the signal mask, which the BSDs' setjmp saves with a system call
++#if defined(_WIN32)
++#define REX_SETJMP setjmp
++#define REX_LONGJMP longjmp
++#else
++#define REX_SETJMP _setjmp
++#define REX_LONGJMP _longjmp
++#endif
++#define ppc_setjmp(guest_buf_addr) (REX_SETJMP(::get_jmp_buf_map()[(guest_buf_addr)]))
+ 
+ [[noreturn]] inline void ppc_longjmp(u32 guest_buf_addr, int val) {
+   auto& map = get_jmp_buf_map();
+   auto it = map.find(guest_buf_addr);
+   if (it != map.end()) {
+-    longjmp(it->second, val);
++    REX_LONGJMP(it->second, val);
+   }
+   std::abort();
+ }
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include <signal.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <array>
+ #include <cerrno>
+@@ -195,23 +196,7 @@
+ // TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
+ thread_local bool alertable_state_ = false;
+ bool DispatchCurrentThreadUserCallback();
+-SleepResult AlertableSleep(std::chrono::microseconds duration) {
+-  alertable_state_ = true;
+-  auto deadline = std::chrono::steady_clock::now() + duration;
+-  while (true) {
+-    if (DispatchCurrentThreadUserCallback()) {
+-      alertable_state_ = false;
+-      return SleepResult::kAlerted;
+-    }
+-    auto now = std::chrono::steady_clock::now();
+-    if (now >= deadline) {
+-      alertable_state_ = false;
+-      return SleepResult::kSuccess;
+-    }
+-    auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+-    Sleep(std::min(remaining, std::chrono::microseconds(1000)));
+-  }
+-}
++SleepResult AlertableSleep(std::chrono::microseconds duration);  // below the waits
+ 
+ TlsHandle AllocateTlsHandle() {
+   auto key = static_cast<pthread_key_t>(-1);
+@@ -287,105 +272,58 @@
+     }
+   }
+ 
+-  static std::pair<WaitResult, size_t> WaitMultiple(std::vector<PosixConditionBase*>&& handles,
+-                                                    bool wait_all,
+-                                                    std::chrono::milliseconds timeout) {
+-    assert_true(!handles.empty());
+-
+-    if (handles.size() == 1) {
+-      auto result = handles[0]->Wait(timeout);
+-      return std::make_pair(result, 0);
+-    }
+-
+-    auto start_time = std::chrono::steady_clock::now();
+-    auto end_time = (timeout == std::chrono::milliseconds::max())
+-                        ? std::chrono::steady_clock::time_point::max()
+-                        : start_time + timeout;
+-
+-    while (true) {
+-      size_t first_signaled = std::numeric_limits<size_t>::max();
+-      bool condition_met = false;
+-      bool all_locked = true;
+-
+-      std::vector<std::unique_lock<std::mutex>> locks;
+-      locks.reserve(handles.size());
+-
+-      for (size_t i = 0; i < handles.size(); ++i) {
+-#if REX_PLATFORM_LINUX
+-        auto native_mutex = static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
+-        int result = pthread_mutex_trylock(native_mutex);
+-        if (result == 0 || result == EOWNERDEAD) {
+-          if (result == EOWNERDEAD) {
+-            pthread_mutex_consistent(native_mutex);
+-          }
+-          locks.emplace_back(handles[i]->mutex_, std::adopt_lock);
+-        } else {
+-          all_locked = false;
+-          break;
+-        }
+-#else
+-        locks.emplace_back(handles[i]->mutex_, std::try_to_lock);
+-        if (!locks.back().owns_lock()) {
+-          all_locked = false;
+-          break;
+-        }
+-#endif
+-      }
+-
+-      if (!all_locked) {
+-        locks.clear();
+-        std::this_thread::yield();
+-        continue;
+-      }
+-
+-      if (wait_all) {
+-        bool all_signaled = true;
+-        for (size_t i = 0; i < handles.size(); ++i) {
+-          if (!handles[i]->signaled()) {
+-            all_signaled = false;
+-            break;
+-          }
+-          if (first_signaled == std::numeric_limits<size_t>::max()) {
+-            first_signaled = i;
+-          }
+-        }
+-        condition_met = all_signaled;
+-      } else {
+-        for (size_t i = 0; i < handles.size(); ++i) {
+-          if (handles[i]->signaled()) {
+-            first_signaled = i;
+-            condition_met = true;
+-            break;
+-          }
+-        }
++  // reLynch: a thread that waits for several objects, or for an object or a user callback. The objects it waits for
++  // (and its callback queue) know it, and wake it when something changes. The wait used to look again every millisecond,
++  // and the last part of a millisecond without a pause: a wait was up to 1 ms late, and the audio thread alone took most
++  // of a CPU core (on the PS5, where a system call costs about 20 us, each waiting thread cost that much).
++  struct Waiter {
++    std::mutex mutex;
++    std::condition_variable changed;
++    bool woken = false;
++
++    void Wake() {
++      {
++        std::lock_guard<std::mutex> lock(mutex);
++        woken = true;
+       }
++      changed.notify_one();
++    }
++  };
+ 
+-      if (condition_met) {
+-        if (wait_all) {
+-          for (size_t i = 0; i < handles.size(); ++i) {
+-            handles[i]->post_execution();
+-          }
+-        } else {
+-          handles[first_signaled]->post_execution();
++  // Takes the objects if the wait is over: the index of the (first) signaled one, or -1.
++  static ptrdiff_t TryAcquire(PosixConditionBase* const* handles, size_t count, bool wait_all) {
++    if (!wait_all || count == 1) {
++      for (size_t i = 0; i < count; ++i) {
++        auto lock = handles[i]->Lock();
++        if (handles[i]->signaled()) {
++          handles[i]->post_execution();
++          return ptrdiff_t(i);
+         }
+-        return std::make_pair(WaitResult::kSuccess, first_signaled);
+-      }
+-
+-      locks.clear();
+-
+-      auto now = std::chrono::steady_clock::now();
+-      if (now >= end_time) {
+-        return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+-      }
+-
+-      if (timeout == std::chrono::milliseconds::max()) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+-      } else {
+-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
+-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+-        std::this_thread::sleep_for(sleep_time);
+       }
++      return -1;
+     }
++    // all at once, locked in the order of their addresses so that two such waits can't block each other
++    std::vector<PosixConditionBase*> sorted(handles, handles + count);
++    std::sort(sorted.begin(), sorted.end());
++    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
++    std::vector<std::unique_lock<std::mutex>> locks;
++    locks.reserve(sorted.size());
++    for (auto* handle : sorted) locks.push_back(handle->Lock());
++    for (auto* handle : sorted) {
++      if (!handle->signaled()) return -1;
++    }
++    for (auto* handle : sorted) handle->post_execution();
++    return 0;
++  }
++
++  void AddWaiter(const std::shared_ptr<Waiter>& waiter) {
++    auto lock = Lock();
++    waiters_.push_back(waiter);
++  }
++
++  void RemoveWaiter(const std::shared_ptr<Waiter>& waiter) {
++    auto lock = Lock();
++    if (auto it = std::find(waiters_.begin(), waiters_.end(), waiter); it != waiters_.end()) waiters_.erase(it);
+   }
+ 
+   virtual void* native_handle() const {
+@@ -395,8 +333,28 @@
+  protected:
+   inline virtual bool signaled() const = 0;
+   inline virtual void post_execution() = 0;
++
++  std::unique_lock<std::mutex> Lock() {
++#if REX_PLATFORM_LINUX
++    auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
++    if (pthread_mutex_lock(native_mutex) == EOWNERDEAD) {
++      pthread_mutex_consistent(native_mutex);
++    }
++    return std::unique_lock<std::mutex>(mutex_, std::adopt_lock);
++#else
++    return std::unique_lock<std::mutex>(mutex_);
++#endif
++  }
++
++  // Wakes everything that waits for this object, with mutex_ held.
++  void NotifyAll() {
++    cond_.notify_all();
++    for (const auto& waiter : waiters_) waiter->Wake();
++  }
++
+   std::condition_variable cond_;
+   std::mutex mutex_;
++  std::vector<std::shared_ptr<Waiter>> waiters_;  // Protected by mutex_
+ };
+ 
+ // There really is no native POSIX handle for a single wait/signal construct
+@@ -416,7 +374,7 @@
+   bool Signal() override {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
+     signal_ = true;
+-    cond_.notify_all();
++    NotifyAll();
+     return true;
+   }
+ 
+@@ -453,7 +411,7 @@
+       *out_previous_count = count_;
+     }
+     count_ += release_count;
+-    cond_.notify_all();
++    NotifyAll();
+     return true;
+   }
+ 
+@@ -461,7 +419,7 @@
+   inline bool signaled() const override { return count_ > 0; }
+   inline void post_execution() override {
+     count_--;
+-    cond_.notify_all();
++    NotifyAll();
+   }
+   uint32_t count_;
+   const uint32_t maximum_count_;
+@@ -485,7 +443,7 @@
+       --count_;
+       // Free to be acquired by another thread
+       if (count_ == 0) {
+-        cond_.notify_all();
++        NotifyAll();
+       }
+       return true;
+     }
+@@ -517,7 +475,7 @@
+   bool Signal() override {
+     std::lock_guard<std::mutex> lock(mutex_);
+     signal_ = true;
+-    cond_.notify_all();
++    NotifyAll();
+     return true;
+   }
+ 
+@@ -796,10 +754,16 @@
+ 
+   void QueueUserCallback(std::function<void()> callback) {
+     WaitStarted();
++    std::shared_ptr<Waiter> waiter;
+     {
+       std::unique_lock<std::mutex> lock(callback_mutex_);
+       user_callbacks_.push_back(std::move(callback));
+       has_pending_user_callbacks_.store(true, std::memory_order_release);
++      waiter = callback_waiter_;
++    }
++    if (waiter) {
++      waiter->Wake();
++      return;
+     }
+ 
+     // If the callback is queued on the current thread, don't self-signal.
+@@ -828,6 +792,15 @@
+     }
+   }
+ 
++  // The waiter that QueueUserCallback wakes while this thread is in an alertable wait (null: it isn't).
++  void SetCallbackWaiter(std::shared_ptr<Waiter> waiter) {
++    std::unique_lock<std::mutex> lock(callback_mutex_);
++    callback_waiter_ = std::move(waiter);
++  }
++  bool has_pending_user_callbacks() const {
++    return has_pending_user_callbacks_.load(std::memory_order_acquire);
++  }
++
+   bool DispatchQueuedUserCallbacks() {
+     if (!has_pending_user_callbacks_.load(std::memory_order_acquire)) {
+       return false;
+@@ -919,7 +892,7 @@
+ 
+       exit_code_ = exit_code;
+       signaled_ = true;
+-      cond_.notify_all();
++      NotifyAll();
+     }
+     if (is_current_thread) {
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+@@ -973,6 +946,7 @@
+   mutable std::mutex callback_mutex_;
+   mutable std::condition_variable state_signal_;
+   std::deque<std::function<void()>> user_callbacks_;
++  std::shared_ptr<Waiter> callback_waiter_;  // Protected by callback_mutex_
+   std::atomic<bool> has_pending_user_callbacks_{false};
+ #if REX_PLATFORM_ANDROID
+   // Name accessible via name() on Android before API 26 which added
+@@ -1001,8 +975,6 @@
+ 
+ namespace {
+ 
+-constexpr auto kAlertablePollSlice = std::chrono::milliseconds(1);
+-
+ class ScopedAlertableState {
+  public:
+   explicit ScopedAlertableState(bool alertable) : alertable_(alertable) {
+@@ -1020,29 +992,63 @@
+   bool alertable_;
+ };
+ 
+-std::chrono::steady_clock::time_point ComputeAlertableDeadline(std::chrono::milliseconds timeout) {
+-  if (timeout == std::chrono::milliseconds::max()) {
+-    return std::chrono::steady_clock::time_point::max();
+-  }
+-  return std::chrono::steady_clock::now() + timeout;
+-}
+-
+-bool HasAlertableTimeoutElapsed(std::chrono::steady_clock::time_point deadline) {
+-  return deadline != std::chrono::steady_clock::time_point::max() &&
+-         std::chrono::steady_clock::now() >= deadline;
+-}
+-
+-std::chrono::milliseconds ComputeAlertableWaitTimeout(
+-    std::chrono::steady_clock::time_point deadline) {
+-  if (deadline == std::chrono::steady_clock::time_point::max()) {
+-    return kAlertablePollSlice;
+-  }
+-  auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+-      deadline - std::chrono::steady_clock::now());
+-  if (remaining <= std::chrono::milliseconds::zero()) {
+-    return std::chrono::milliseconds::zero();
++// Waits for one (or all) of the objects, or for a user callback when alertable. No objects: only for the time or a
++// callback.
++std::pair<WaitResult, size_t> WaitForAny(PosixConditionBase* const* handles, size_t count, bool wait_all,
++                                         bool is_alertable, std::chrono::microseconds timeout, bool forever) {
++  using Waiter = PosixConditionBase::Waiter;
++  using clock = std::chrono::steady_clock;
++  ScopedAlertableState alertable_state_guard(is_alertable);
++  if (is_alertable && DispatchCurrentThreadUserCallback()) {
++    return {WaitResult::kUserCallback, 0};
++  }
++  if (count) {
++    if (const ptrdiff_t index = PosixConditionBase::TryAcquire(handles, count, wait_all); index >= 0) {
++      return {WaitResult::kSuccess, size_t(index)};
++    }
++  }
++  if (!forever && timeout <= std::chrono::microseconds::zero()) {
++    return {WaitResult::kTimeout, 0};
++  }
++
++  // shared with the objects, so one that is signaled while this thread is being terminated has nothing to trip over
++  static thread_local std::shared_ptr<Waiter> thread_waiter;
++  if (!thread_waiter) thread_waiter = std::make_shared<Waiter>();
++  const std::shared_ptr<Waiter> waiter = thread_waiter;
++  const auto deadline = forever ? clock::time_point::max() : clock::now() + timeout;
++  auto* thread = is_alertable ? current_thread_condition_ : nullptr;
++  std::pair<WaitResult, size_t> result{WaitResult::kTimeout, 0};
++  for (;;) {
++    waiter->woken = false;
++    for (size_t i = 0; i < count; ++i) handles[i]->AddWaiter(waiter);
++    if (thread) thread->SetCallbackWaiter(waiter);
++    bool callback = false;
++    for (bool last = false;;) {
++      if (thread && thread->has_pending_user_callbacks()) {
++        callback = true;
++        break;
++      }
++      if (count) {
++        if (const ptrdiff_t index = PosixConditionBase::TryAcquire(handles, count, wait_all); index >= 0) {
++          result = {WaitResult::kSuccess, size_t(index)};
++          break;
++        }
++      }
++      if (last) break;
++      std::unique_lock<std::mutex> lock(waiter->mutex);
++      const auto woken = [&waiter] { return waiter->woken; };
++      if (forever) {
++        waiter->changed.wait(lock, woken);
++      } else {
++        last = !waiter->changed.wait_until(lock, deadline, woken);
++      }
++      waiter->woken = false;
++    }
++    if (thread) thread->SetCallbackWaiter(nullptr);
++    for (size_t i = 0; i < count; ++i) handles[i]->RemoveWaiter(waiter);
++    if (!callback) return result;
++    if (DispatchCurrentThreadUserCallback()) return {WaitResult::kUserCallback, 0};
+   }
+-  return std::min(remaining, kAlertablePollSlice);
+ }
+ 
+ }  // namespace
+@@ -1085,6 +1091,12 @@
+ template <>
+ PosixConditionHandle<Thread>::PosixConditionHandle(pthread_t thread) : handle_(thread) {}
+ 
++SleepResult AlertableSleep(std::chrono::microseconds duration) {
++  return WaitForAny(nullptr, 0, false, true, duration, false).first == WaitResult::kUserCallback
++             ? SleepResult::kAlerted
++             : SleepResult::kSuccess;
++}
++
+ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::milliseconds timeout) {
+   auto posix_wait_handle = dynamic_cast<PosixWaitHandle*>(wait_handle);
+   if (posix_wait_handle == nullptr) {
+@@ -1094,26 +1106,12 @@
+     return posix_wait_handle->condition().Wait(timeout);
+   }
+ 
+-  ScopedAlertableState alertable_state_guard(true);
+-  auto deadline = ComputeAlertableDeadline(timeout);
+-
+-  while (true) {
+-    if (DispatchCurrentThreadUserCallback()) {
+-      return WaitResult::kUserCallback;
+-    }
+-    if (HasAlertableTimeoutElapsed(deadline)) {
+-      return WaitResult::kTimeout;
+-    }
+-    auto result = posix_wait_handle->condition().Wait(ComputeAlertableWaitTimeout(deadline));
+-    if (result != WaitResult::kTimeout) {
+-      return result;
+-    }
+-  }
++  PosixConditionBase* condition = &posix_wait_handle->condition();
++  return WaitForAny(&condition, 1, false, true, timeout, timeout == std::chrono::milliseconds::max()).first;
+ }
+ 
+ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_handle_to_wait_on,
+                          bool is_alertable, std::chrono::milliseconds timeout) {
+-  auto result = WaitResult::kFailed;
+   auto posix_wait_handle_to_signal = dynamic_cast<PosixWaitHandle*>(wait_handle_to_signal);
+   auto posix_wait_handle_to_wait_on = dynamic_cast<PosixWaitHandle*>(wait_handle_to_wait_on);
+   if (posix_wait_handle_to_signal == nullptr || posix_wait_handle_to_wait_on == nullptr) {
+@@ -1127,20 +1125,8 @@
+     return posix_wait_handle_to_wait_on->condition().Wait(timeout);
+   }
+ 
+-  ScopedAlertableState alertable_state_guard(true);
+-  auto deadline = ComputeAlertableDeadline(timeout);
+-  while (true) {
+-    if (DispatchCurrentThreadUserCallback()) {
+-      return WaitResult::kUserCallback;
+-    }
+-    if (HasAlertableTimeoutElapsed(deadline)) {
+-      return WaitResult::kTimeout;
+-    }
+-    result = posix_wait_handle_to_wait_on->condition().Wait(ComputeAlertableWaitTimeout(deadline));
+-    if (result != WaitResult::kTimeout) {
+-      return result;
+-    }
+-  }
++  PosixConditionBase* condition = &posix_wait_handle_to_wait_on->condition();
++  return WaitForAny(&condition, 1, false, true, timeout, timeout == std::chrono::milliseconds::max()).first;
+ }
+ 
+ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
+@@ -1155,25 +1141,8 @@
+     }
+     conditions.push_back(&handle->condition());
+   }
+-  if (!is_alertable) {
+-    return PosixConditionBase::WaitMultiple(std::move(conditions), wait_all, timeout);
+-  }
+-
+-  ScopedAlertableState alertable_state_guard(true);
+-  auto deadline = ComputeAlertableDeadline(timeout);
+-  while (true) {
+-    if (DispatchCurrentThreadUserCallback()) {
+-      return std::make_pair(WaitResult::kUserCallback, 0);
+-    }
+-    if (HasAlertableTimeoutElapsed(deadline)) {
+-      return std::make_pair(WaitResult::kTimeout, 0);
+-    }
+-    auto result = PosixConditionBase::WaitMultiple(std::vector<PosixConditionBase*>(conditions),
+-                                                   wait_all, ComputeAlertableWaitTimeout(deadline));
+-    if (result.first != WaitResult::kTimeout) {
+-      return result;
+-    }
+-  }
++  return WaitForAny(conditions.data(), conditions.size(), wait_all, is_alertable, timeout,
++                    timeout == std::chrono::milliseconds::max());
+ }
+ 
+ class PosixEvent : public PosixConditionHandle<Event> {
+@@ -1374,7 +1343,7 @@
+     std::unique_lock<std::mutex> lock(thread->handle_.mutex_);
+     thread->handle_.exit_code_ = 0;
+     thread->handle_.signaled_ = true;
+-    thread->handle_.cond_.notify_all();
++    thread->handle_.NotifyAll();
+   }
+ 
+   current_thread_ = nullptr;
+diff --git a/src/core/timer_queue.cpp b/src/core/timer_queue.cpp
+--- a/src/core/timer_queue.cpp
++++ b/src/core/timer_queue.cpp
+@@ -12,17 +12,13 @@
+ #include <algorithm>
+ #include <forward_list>
+ 
+-#include <disruptorplus/multi_threaded_claim_strategy.hpp>
+-#include <disruptorplus/ring_buffer.hpp>
+-#include <disruptorplus/sequence_barrier.hpp>
+-#include <disruptorplus/spin_wait_strategy.hpp>
++#include <condition_variable>
++#include <mutex>
+ 
+ #include <rex/assert.h>
+ #include <rex/thread.h>
+ #include <rex/thread/timer_queue.h>
+ 
+-namespace dp = disruptorplus;
+-
+ namespace rex::thread {
+ 
+ using WaitItem = TimerQueueWaitItem;
+@@ -33,12 +29,7 @@
+   static_assert(clock::is_steady);
+ 
+  public:
+-  TimerQueue()
+-      : buffer_(kWaitCount),
+-        wait_strategy_(),
+-        claim_strategy_(kWaitCount, wait_strategy_),
+-        consumed_(wait_strategy_) {
+-    claim_strategy_.add_claim_barrier(consumed_);
++  TimerQueue() {
+     dispatch_thread_ =
+         std::jthread([this](std::stop_token stop_token) { TimerThreadMain(stop_token); });
+   }
+@@ -56,7 +47,6 @@
+   }
+ 
+   void TimerThreadMain(std::stop_token stop_token) {
+-    dp::sequence_t next_sequence = 0;
+     const auto comp = [](const std::shared_ptr<WaitItem>& left,
+                          const std::shared_ptr<WaitItem>& right) {
+       return left->due_ < right->due_;
+@@ -66,20 +56,20 @@
+ 
+     while (!stop_token.stop_requested()) {
+       {
+-        // Consume new wait items and add them to sorted wait queue
+-        dp::sequence_t available = claim_strategy_.wait_until_published(
+-            next_sequence, next_sequence - 1,
+-            wait_queue_.empty() ? clock::time_point::max() : wait_queue_.front()->due_);
+-
+-        // Check for timeout
+-        if (available != next_sequence - 1) {
+-          std::forward_list<std::shared_ptr<WaitItem>> wait_items;
+-          do {
+-            wait_items.push_front(std::move(buffer_[next_sequence]));
+-          } while (next_sequence++ != available);
+-
+-          consumed_.publish(available);
+-
++        // Consume new wait items and add them to sorted wait queue. reLynch: this thread sleeps until there is one or
++        // the next is due; it used to look again and again, which took a part of a CPU core all the time.
++        std::forward_list<std::shared_ptr<WaitItem>> wait_items;
++        {
++          std::unique_lock<std::mutex> lock(mutex_);
++          const auto has_new = [this] { return !new_items_.empty(); };
++          if (wait_queue_.empty()) {
++            new_item_.wait(lock, has_new);
++          } else {
++            new_item_.wait_until(lock, wait_queue_.front()->due_, has_new);
++          }
++          wait_items.swap(new_items_);
++        }
++        if (!wait_items.empty()) {
+           wait_items.sort(comp);
+           wait_queue_.merge(wait_items, comp);
+         }
+@@ -129,9 +119,11 @@
+     // Mitigate callback flooding
+     wait_item->due_ = std::max(clock::now() - wait_item->interval_, wait_item->due_);
+ 
+-    auto sequence = claim_strategy_.claim_one();
+-    buffer_[sequence] = std::move(wait_item);
+-    claim_strategy_.publish(sequence);
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      new_items_.push_front(std::move(wait_item));
++    }
++    new_item_.notify_one();
+ 
+     return wait_item_weak;
+   }
+@@ -139,12 +131,10 @@
+   std::jthread::id dispatch_thread_id() const { return dispatch_thread_.get_id(); }
+ 
+  private:
+-  // This ring buffer will be used to introduce timers queued by the public API
+-  static constexpr size_t kWaitCount = 512;
+-  dp::ring_buffer<std::shared_ptr<WaitItem>> buffer_;
+-  dp::spin_wait_strategy wait_strategy_;
+-  dp::multi_threaded_claim_strategy<dp::spin_wait_strategy> claim_strategy_;
+-  dp::sequence_barrier<dp::spin_wait_strategy> consumed_;
++  // timers queued by the public API, for the dispatch thread to sort in
++  std::mutex mutex_;
++  std::condition_variable new_item_;
++  std::forward_list<std::shared_ptr<WaitItem>> new_items_;  // Protected by mutex_
+ 
+   // This is a _sorted_ (ascending due_) list of active timers managed by a
+   // dedicated thread
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -48,7 +48,7 @@
+ // next buffer, the chain dies, and the screen freezes. Pausing the CP worker a
+ // little after each ring drain holds the GPU back so the render stays ahead and
+ // the chain survives. Tune live in the .toml (ge_gpu_throttle_us = N); 0 = off.
+-REXCVAR_DEFINE_INT32(ge_gpu_throttle_us, 120, "GPU",
++REXCVAR_DEFINE_INT32(ge_gpu_throttle_us, 0, "GPU",
+                      "GoldenEye: microseconds to pause the CP worker after each ring drain so the "
+                      "emulated GPU cannot outrun the render thread (0 = off)")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+@@ -259,11 +259,28 @@
+ 
+ void CommandProcessor::InvalidateGpuMemory() {}
+ 
++namespace {
++// reLynch: whether a setting was changed from its default, looked up again only every few thousand draws. The lookup
++// takes a lock and builds several strings, and it is asked for with every draw.
++class NonDefaultSetting {
++ public:
++  bool Get(const char* name) {
++    if (!(calls_++ & 4095)) value_ = rex::cvar::HasNonDefaultValue(name);
++    return value_;
++  }
++
++ private:
++  uint32_t calls_ = 0;
++  bool value_ = false;
++};
++}  // namespace
++
+ ReadbackResolveMode CommandProcessor::GetReadbackResolveMode(
+     bool legacy_readback_resolve_enabled) const {
++  static thread_local NonDefaultSetting readback_resolve_set;
+   ReadbackResolveMode shared_mode = ParseReadbackResolveMode(REXCVAR_GET(readback_resolve));
+   bool shared_mode_overrides_legacy = shared_mode != ReadbackResolveMode::kDisabled ||
+-                                      rex::cvar::HasNonDefaultValue("readback_resolve");
++                                      readback_resolve_set.Get("readback_resolve");
+   if (shared_mode_overrides_legacy) {
+     return shared_mode;
+   }
+@@ -272,8 +289,9 @@
+ }
+ 
+ bool CommandProcessor::IsReadbackMemexportEnabled(bool legacy_backend_flag) const {
++  static thread_local NonDefaultSetting legacy_readback_memexport_set;
+   if (legacy_readback_memexport_cvar_name_ &&
+-      rex::cvar::HasNonDefaultValue(legacy_readback_memexport_cvar_name_)) {
++      legacy_readback_memexport_set.Get(legacy_readback_memexport_cvar_name_)) {
+     return legacy_backend_flag;
+   }
+   return REXCVAR_GET(readback_memexport);
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ #include <utility>
+ 
+@@ -910,6 +911,8 @@
+       if (REXCVAR_GET(gpu_allow_invalid_fetch_constants)) {
+         break;
+       }
++      // reLynch: the game leaves such a constant set for whole scenes, and it was logged with every draw
++      if (static std::atomic<uint32_t> told{0}; told.fetch_add(1, std::memory_order_relaxed) >= 4) return;
+       REXGPU_WARN(
+           "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
+           "has \"invalid\" type! This is incorrect behavior, but you can try "
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -408,8 +408,9 @@
+   }
+ 
+   // Some texture or buffer is empty, for example - safe to draw in this case.
+-  std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
+-  merged_ranges.reserve(count);
++  // reLynch: kept between calls (several for every draw), so that they don't allocate
++  static thread_local std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
++  merged_ranges.clear();
+   for (size_t i = 0; i < count; ++i) {
+     uint32_t start = ranges[i].first;
+     uint32_t length = ranges[i].second;
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -64,6 +64,11 @@
+ REXCVAR_DEFINE_BOOL(vulkan_submit_on_primary_buffer_end, true, "GPU/Vulkan",
+                     "Submit command buffer when PM4 primary buffer ends")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
++// reLynch: this game ends the primary buffer many times a frame, and each submission costs a system call and a flush of
++// the GPU's caches. The swap submits what is left.
++REXCVAR_DEFINE_UINT32(vulkan_submit_min_draws, 256, "GPU/Vulkan",
++                      "Draws to gather before a submission at the end of a PM4 primary buffer")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ #if REX_PLATFORM_PS5
+ #define RELYNCH_REUSE_TEXTURE_SETS true
+@@ -74,6 +79,11 @@
+                     "reLynch: a draw with the previous draw's textures and samplers keeps its descriptor sets instead "
+                     "of writing new ones");
+ 
++REXCVAR_DEFINE_DOUBLE(film_grain, 0.35, "GPU",
++                      "reLynch: how much of the game's film grain stays, from 0 (none) to 1 (as on the Xbox 360)")
++    .range(0.0, 1.0)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
+                     "Use VK_KHR_dynamic_rendering for Vulkan GPU emulation when supported by the "
+                     "device (falls back to render passes otherwise)")
+@@ -2299,6 +2309,7 @@
+                                        uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
+   relynch_perf::Timer relynch_swap(relynch_perf::g_counters.swap_ns);
++  relynch_perf::Add(relynch_perf::g_counters.swaps, 1u);
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -3604,6 +3615,7 @@
+ 
+ void VulkanCommandProcessor::OnPrimaryBufferEnd() {
+   if (REXCVAR_GET(vulkan_submit_on_primary_buffer_end) && submission_open_ &&
++      relynch_submission_draws_ >= REXCVAR_GET(vulkan_submit_min_draws) &&
+       CanEndSubmissionImmediately()) {
+     EndSubmission(false);
+   }
+@@ -3621,6 +3633,7 @@
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   relynch_perf::Add(relynch_perf::g_counters.draws, 1u);
++  ++relynch_submission_draws_;
+ 
+   const RegisterFile& regs = *register_file_;
+   (void)index_buffer_info;
+@@ -4009,7 +4022,20 @@
+   // the new layout.
+   {
+     relynch_perf::Timer relynch_bind(relynch_perf::g_counters.bind_ns, relynch_sample);
+-    if (!UpdateBindings(vertex_shader, pixel_shader)) {
++    // reLynch: Kane & Lynch 2's film grain. Its last full-screen pass adds coloured noise in the dark parts of the
++    // picture, as strong as pixel shader constant 1 (red, green, blue) says; film_grain sets how much of it stays.
++    const float grain = float(REXCVAR_GET(film_grain));
++    if (grain < 1.0f && pixel_shader && pixel_shader->ucode_data_hash() == UINT64_C(0x91507E31BD0CD8EA)) {
++      float* strength = reinterpret_cast<float*>(&register_file_->values[XE_GPU_REG_SHADER_CONSTANT_256_X + 4]);
++      const float set[3] = {strength[0], strength[1], strength[2]};
++      constexpr uint32_t kConstants = UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatPixel;
++      for (int i = 0; i < 3; ++i) strength[i] *= grain;
++      current_constant_buffers_up_to_date_ &= ~kConstants;
++      const bool updated = UpdateBindings(vertex_shader, pixel_shader);
++      for (int i = 0; i < 3; ++i) strength[i] = set[i];
++      current_constant_buffers_up_to_date_ &= ~kConstants;
++      if (!updated) return draw_fail("update_bindings");
++    } else if (!UpdateBindings(vertex_shader, pixel_shader)) {
+       return draw_fail("update_bindings");
+     }
+   }
+@@ -5237,6 +5263,7 @@
+ 
+   if (!submission_open_) {
+     submission_open_ = true;
++    relynch_submission_draws_ = 0;
+ 
+     // Start a new deferred command buffer - will submit it to the real one in
+     // the end of the submission (when async pipeline object creation requests
