@@ -63,9 +63,10 @@ void FiberMain(void* arg) {
 [[noreturn]] void Run(Script* s) {
   s->back = Fiber::Current();
   s->done = false;
+  Script* const outer = current;  // a script that runs the scheduler itself
   current = s;
   Fiber::SwitchTo(s->fiber);
-  current = nullptr;
+  current = outer;
   if (s->done) {
     waiting.erase(s->buffer);
     idle.push_back(s);

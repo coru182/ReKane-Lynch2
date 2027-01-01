@@ -667,10 +667,10 @@ index 8aced51..b289472 100644
        }
  #elif REX_ARCH_ARM64
 diff --git a/src/core/fiber_posix.cpp b/src/core/fiber_posix.cpp
-index e7c53fd..3e55fe4 100644
+index e7c53fd..c2d409f 100644
 --- a/src/core/fiber_posix.cpp
 +++ b/src/core/fiber_posix.cpp
-@@ -10,7 +10,120 @@
+@@ -10,7 +10,122 @@
   */
  
  #include <rex/platform.h>
@@ -779,7 +779,9 @@ index e7c53fd..3e55fe4 100644
 +void Fiber::Destroy() {
 +  // Thread fibers are destroyed from the owning thread itself.
 +  if (is_thread_fiber_) {
-+    tls_current_ = nullptr;
++    // reLynch: by any thread, in fact: an XThread's destructor runs on the thread that lets go of its last reference,
++    // which lost its own current fiber here (the scripts' next switch wrote to address 0x80)
++    if (tls_current_ == this) tls_current_ = nullptr;
 +  } else {
 +    assert(this != tls_current_ && "Destroy called on the currently running fiber");
 +  }
@@ -792,7 +794,18 @@ index e7c53fd..3e55fe4 100644
  
  #include <rex/thread/fiber.h>
  
-@@ -75,4 +188,4 @@ void Fiber::Destroy() {
+@@ -65,7 +180,9 @@ void Fiber::SwitchTo(Fiber* target) {
+ void Fiber::Destroy() {
+   // Thread fibers are destroyed from the owning thread itself.
+   if (is_thread_fiber_) {
+-    tls_current_ = nullptr;
++    // reLynch: by any thread, in fact: an XThread's destructor runs on the thread that lets go of its last reference,
++    // which lost its own current fiber here (the scripts' next switch wrote to address 0x80)
++    if (tls_current_ == this) tls_current_ = nullptr;
+   } else {
+     assert(this != tls_current_ && "Destroy called on the currently running fiber");
+   }
+@@ -75,4 +192,4 @@ void Fiber::Destroy() {
  
  }  // namespace rex::thread
  

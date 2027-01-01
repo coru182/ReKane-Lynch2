@@ -35,3 +35,10 @@ address = 0x825B8B80
 name = "kl2_script_resume"
 registers = ["r3", "r4"]
 after_instruction = false
+
+# Direct3D waits for a late GPU instead of calling it hung (src/kl2_gpu.cpp):
+[[midasm_hook]]
+address = 0x82674D64
+name = "kl2_gpu_late"
+jump_address_on_true = 0x82674D74
+after_instruction = false

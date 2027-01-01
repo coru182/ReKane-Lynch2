@@ -5,6 +5,9 @@
 - The recompiler gets through the whole of `default.xex` (title ID 534307F8, no title update), and the generated code
   compiles. Built for Linux, the game boots to its main menu with the right picture, and the
   first level loads and plays its opening scenes. It builds for the PS5 too, but hasn't run on one yet.
+- `patches/rexglue-ps5.patch`: when one of the game's threads was cleaned up by another, the other lost its own fiber and the
+  game crashed (a minute into the first level's gameplay).
+- `game/src/kl2_gpu.cpp`: Direct3D waits for a late GPU. It called the GPU hung after 5 seconds and never drew again.
 - `game/src/kl2_scripts.cpp`: the game's script coroutines run on host fibers; loading a level crashed without it.
 - From reEye: the fix for suspended threads that never started (the game stayed at "Buffering"), the guest clock, the
   log lines for unhandled faults, the GPU counters and the toolchain setup fixes.
