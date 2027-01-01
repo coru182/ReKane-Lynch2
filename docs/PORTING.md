@@ -16,8 +16,8 @@ GoldenEye render worker reading zeros in its command list) is in GoldenEye's own
 ## What is new for Kane & Lynch 2
 
 - **The game project** (`game/`): there is no PC recompile of this game to start from, unlike GoldenEye-Recomp.
-  The recompiler's configuration starts empty and is filled in from the analysis errors
-  ([FIRST-CODEGEN.md](FIRST-CODEGEN.md)). Game hooks and fixes go in `game/src/` once it runs.
+  The recompiler's configuration comes from its analysis errors ([FIRST-CODEGEN.md](FIRST-CODEGEN.md)) and from a
+  search for pointers to functions it missed (`game/kl2_functions.toml`). Game hooks and fixes go in `game/src/` once it runs.
 - **Four controllers** (`ps5/input_ps5.cpp`): the 360's controllers 1-4 are the DualSenses of the users signed in
   on the PS5. Controller 1 is the user who started the app; the others take the next free controller in sign-in
   order, also while the game runs (the list is read again every second); signing out frees the controller. Tested
@@ -34,9 +34,23 @@ GoldenEye render worker reading zeros in its command list) is in GoldenEye's own
 - Thread stacks come from the title's flexible memory: 16 MB per thread, checked (reSplitFP).
 - Check imports at build time (reColossus `tools/check_imports.py`), not on the console.
 
+## Testing on Linux, without the console
+
+After `./setup.sh`, the same generated code builds for Linux with the SDK's own window, sound and input:
+
+```sh
+cmake -S work/game -B work/linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-20 \
+    -DCMAKE_CXX_COMPILER=clang++-20 -DREXSDK_DIR=$PWD/deps/rexglue -DREXGLUE_USE_VULKAN=ON
+cmake --build work/linux
+LD_LIBRARY_PATH=deps/rexglue/out/linux-amd64 work/linux/kl2 --game_data_root=/path/to/disc-files
+```
+
+State: it opens `scenes/KaneAndLynch.zip`, draws the "Buffering" screen and keeps presenting frames, but the count
+stays at 40%. Tested only with software Vulkan (lavapipe), where the GPU thread also sometimes blocks in a wait.
+
 ## Order of work
 
-1. Codegen without analysis errors (`work/codegen.log`).
+1. Codegen without analysis errors (`work/codegen.log`): done.
 2. Compile with the PS5 compiler; empty `build-ps5/compile-errors.txt`.
 3. Link; no raw syscalls, no ucontext, no large-model sections (build-ps5.sh checks all three).
 4. Boot to the game's first frame with logging to `/data/relynch/log.txt`.

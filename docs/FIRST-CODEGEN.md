@@ -1,6 +1,7 @@
 # The first recompile
 
-Nobody has recompiled Kane & Lynch 2 before, so the recompiler starts knowing nothing about it. Its analysis
+The original disc's `default.xex` now goes through without errors. This is how it was done, and what to do for
+another version of it. The recompiler's analysis
 finds functions and branches in `default.xex` on its own and lists what it couldn't resolve. Each of those needs
 an entry in `game/kl2_config.toml`. GoldenEye-Recomp's `ge_config.toml` is the same kind of file, grown over many of
 these rounds.
