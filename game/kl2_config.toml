@@ -1,0 +1,19 @@
+# reLynch: what the recompiler has to be told about Kane & Lynch 2's code. Empty to start: the first
+# `./setup.sh` run's "=== ANALYSIS ERRORS ===" (saved to work/codegen.log) says what goes here.
+# docs/FIRST-CODEGEN.md explains each kind of entry.
+
+# Functions the analysis splits or sizes wrongly:
+# [functions]
+# 0x82000000 = { size = 0x40 }
+# 0x82000100 = { name = "kl2_something" }
+
+# Jump tables (switch statements) the analysis can't resolve on its own:
+# [[switch_tables]]
+# address = 0x82000000
+# register = 11
+# labels = [0x82000010, 0x82000020]
+
+# Words in code sections that are data, not instructions:
+# [[invalid_instructions]]
+# data = 0x00000000
+# size = 4

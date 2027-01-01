@@ -1,0 +1,1476 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a217a6e..4ef7c49 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -92,7 +92,10 @@ set(CMAKE_RELWITHDEBINFO_POSTFIX rd)
+ 
+ if(NOT WIN32)
+     # Use appropriate code model based on architecture
+-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
++    if(REXGLUE_PS5)
++        # reLynch: the default (small) model on the PS5. The large model's .lrodata / .ldata / .lbss land where the
++        # PS5 packager puts the process parameters ("LLVM layout leaves no room"), and the program is far under 2 GB.
++    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+         # Large code model on x86_64 for linking with very large recompiled executables (35MB+)
+         add_compile_options(-mcmodel=large)
+     else()
+@@ -125,7 +128,10 @@ if(WIN32)
+     endif()
+     add_compile_definitions(REX_PLATFORM_WINDOWS=1)
+ elseif(UNIX AND NOT APPLE)
+-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
++    if(REXGLUE_PS5)
++        # reLynch: the PS5 build's libraries go to out/ps5-amd64, apart from the Linux build's (the ReXGlue CLI)
++        set(REX_PLATFORM "ps5-amd64")
++    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+         set(REX_PLATFORM "linux-amd64")
+     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
+         set(REX_PLATFORM "linux-arm64")
+diff --git a/cmake/rexglue_helpers.cmake b/cmake/rexglue_helpers.cmake
+index 0471872..1c83760 100644
+--- a/cmake/rexglue_helpers.cmake
++++ b/cmake/rexglue_helpers.cmake
+@@ -15,12 +15,17 @@
+ #==========================================================
+ function(rexglue_apply_target_settings target_name)
+     if(UNIX AND NOT APPLE)
++        if(NOT REXGLUE_PS5)  # reLynch: no GTK on the PS5 (its host headers would mix with the PS5 SDK's)
+         find_package(PkgConfig REQUIRED)
+         pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+         target_include_directories(${target_name} PRIVATE ${GTK3_INCLUDE_DIRS})
+         target_link_libraries(${target_name} PRIVATE ${GTK3_LIBRARIES})
++        endif()
+         # Large executable support
+-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
++        # reLynch: not on the PS5. The program is far under 2 GB, and the large model's .ldata / .lbss / .lrodata
++        # sections land where the PS5 packager puts the process parameters ("LLVM layout leaves no room").
++        if(REXGLUE_PS5)
++        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+             target_link_options(${target_name} PRIVATE -Wl,--no-relax)
+             target_compile_options(${target_name} PRIVATE -mcmodel=large)
+         elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
+@@ -51,6 +56,9 @@ function(rexglue_configure_target target_name)
+     if(WIN32)
+         target_sources(${target_name} PRIVATE
+             ${REXGLUE_SHARE_DIR}/windowed_app_main_win.cpp)
++    elseif(REXGLUE_PS5)
++        # reLynch: the PS5 host (reLynch's ps5/) supplies the entry point, UI loop and window instead of GTK
++        target_sources(${target_name} PRIVATE ${REXGLUE_PS5_HOST_SOURCES})
+     else()
+         target_sources(${target_name} PRIVATE
+             ${REXGLUE_SHARE_DIR}/windowed_app_main_posix.cpp)
+diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
+index f8949ca..39400fc 100644
+--- a/include/rex/audio/sdl/sdl_audio_driver.h
++++ b/include/rex/audio/sdl/sdl_audio_driver.h
+@@ -12,9 +12,15 @@
+ #pragma once
+ 
+ #include <mutex>
++#include <atomic>
+ #include <queue>
+ #include <stack>
+ 
++#include <rex/platform.h>
++#if REX_PLATFORM_PS5
++#include <pthread.h>
++#endif
++
+ #include <rex/audio/audio_driver.h>
+ #include <rex/thread.h>
+ 
+@@ -49,6 +55,14 @@ class SDLAudioDriver : public AudioDriver {
+   std::queue<float*> frames_queued_ = {};
+   std::stack<float*> frames_unused_ = {};
+   std::mutex frames_mutex_ = {};
++
++#if REX_PLATFORM_PS5
++  // reLynch: the PS5's audio out takes the place of SDL's device (sdl_audio_driver.cpp)
++  static void* Ps5OutputThread(void* driver);
++  int ps5_port_ = -1;
++  std::atomic<bool> ps5_running_{false};
++  pthread_t ps5_thread_{};
++#endif
+ };
+ 
+ }  // namespace rex::audio::sdl
+diff --git a/include/rex/chrono/chrono.h b/include/rex/chrono/chrono.h
+index 8761cff..2248fe9 100644
+--- a/include/rex/chrono/chrono.h
++++ b/include/rex/chrono/chrono.h
+@@ -114,6 +114,8 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
+ }  // namespace chrono
+ }  // namespace rex
+ 
++#include <rex/chrono/clock_cast_compat.h>  // reLynch: libc++ 18 has no clock_cast
++
+ namespace std::chrono {
+ 
+ template <>
+diff --git a/include/rex/chrono/chrono_steady_cast.h b/include/rex/chrono/chrono_steady_cast.h
+index 8401109..bfd0317 100644
+--- a/include/rex/chrono/chrono_steady_cast.h
++++ b/include/rex/chrono/chrono_steady_cast.h
+@@ -20,6 +20,8 @@
+ // epoch as a steady clock in waits. In such cases, include this header and use
+ // clock_cast<>().
+ 
++#include <rex/chrono/clock_cast_compat.h>  // reLynch: libc++ 18 has no clock_cast
++
+ namespace std::chrono {
+ 
+ // This conveniently works only for Host time domain because Guest needs
+diff --git a/include/rex/chrono/clock_cast_compat.h b/include/rex/chrono/clock_cast_compat.h
+new file mode 100644
+index 0000000..9484741
+--- /dev/null
++++ b/include/rex/chrono/clock_cast_compat.h
+@@ -0,0 +1,31 @@
++/**
++ * reLynch: std::chrono::clock_time_conversion and clock_cast for standard libraries that lack them (libc++ 18, the
++ * PS5 SDK's). Only the direct conversions ReXGlue specializes are supported: no conversion through system_clock or
++ * utc_clock as the full C++20 clock_cast does.
++ */
++#pragma once
++
++#include <chrono>
++
++#if defined(_LIBCPP_VERSION) && (!defined(__cpp_lib_chrono) || __cpp_lib_chrono < 201907L)
++#define REX_CLOCK_CAST_COMPAT 1
++namespace std::chrono {
++
++template <class DestClock, class SourceClock>
++struct clock_time_conversion {};
++
++template <class Clock>
++struct clock_time_conversion<Clock, Clock> {
++  template <class Duration>
++  time_point<Clock, Duration> operator()(const time_point<Clock, Duration>& t) const {
++    return t;
++  }
++};
++
++template <class DestClock, class SourceClock, class Duration>
++auto clock_cast(const time_point<SourceClock, Duration>& t) {
++  return clock_time_conversion<DestClock, SourceClock>{}(t);
++}
++
++}  // namespace std::chrono
++#endif
+diff --git a/include/rex/memory/utils.h b/include/rex/memory/utils.h
+index 8ccb52c..7bae23c 100644
+--- a/include/rex/memory/utils.h
++++ b/include/rex/memory/utils.h
+@@ -145,6 +145,12 @@ void AlignedFree(T* ptr) {
+ using FileMappingHandle = intptr_t;
+ constexpr FileMappingHandle kFileMappingHandleInvalid = -1;
+ 
++#if REX_PLATFORM_PS5
++// reLynch: the reserved range the guest's views are mapped into on the PS5 (memory_posix.cpp)
++void* ReserveGuestArena(size_t length);
++void ReleaseGuestArena(void* base, size_t length);
++#endif
++
+ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+                                           PageAccess access, bool commit);
+ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path);
+diff --git a/include/rex/platform.h b/include/rex/platform.h
+index 57d8cf6..e639a8e 100644
+--- a/include/rex/platform.h
++++ b/include/rex/platform.h
+@@ -38,6 +38,12 @@
+ #elif defined(__gnu_linux__)
+ #define REX_PLATFORM_GNU_LINUX 1
+ #define REX_PLATFORM_LINUX 1
++#elif defined(__PROSPERO__)
++// PS5 (reLynch): FreeBSD-based; takes the POSIX code paths, with REX_PLATFORM_PS5 for what differs from Linux
++#undef REX_PLATFORM_PS5
++#define REX_PLATFORM_PS5 1
++#undef REX_PLATFORM_LINUX
++#define REX_PLATFORM_LINUX 1
+ #else
+ #error Unsupported target OS.
+ #endif
+@@ -59,6 +65,9 @@
+ #ifndef REX_PLATFORM_LINUX
+ #define REX_PLATFORM_LINUX 0
+ #endif
++#ifndef REX_PLATFORM_PS5
++#define REX_PLATFORM_PS5 0
++#endif
+ 
+ #if defined(__clang__)
+ #define REX_COMPILER_CLANG 1
+@@ -156,3 +165,6 @@ const char kPathSeparator = '/';
+ const char kGuestPathSeparator = '\\';
+ 
+ }  // namespace rex
++
++// reLynch: PS5 compatibility for the POSIX code paths
++#include <rex/platform_ps5.h>
+diff --git a/include/rex/platform_ps5.h b/include/rex/platform_ps5.h
+new file mode 100644
+index 0000000..245410f
+--- /dev/null
++++ b/include/rex/platform_ps5.h
+@@ -0,0 +1,22 @@
++/**
++ * reLynch: PS5 compatibility for ReXGlue's POSIX (Linux) code paths.
++ *
++ * The PS5 is FreeBSD-based: off_t is always 64-bit (no *64 variants), there is no CLOCK_MONOTONIC_RAW, and a thread
++ * id comes from pthread_getthreadid_np(). Included at the end of rex/platform.h when REX_PLATFORM_PS5.
++ */
++#pragma once
++
++#if REX_PLATFORM_PS5
++
++#define ftruncate64 ftruncate
++#define mmap64 mmap
++#define fstat64 fstat
++#define stat64 stat
++#define lseek64 lseek
++#define fseeko64 fseeko
++#define ftello64 ftello
++#define fopen64 fopen
++#define off64_t off_t
++#define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC
++
++#endif  // REX_PLATFORM_PS5
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+index 3c3969a..2e79d9f 100644
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -32,7 +32,8 @@ namespace rex::memory::detail {
+ /// The backing file maps the 0xE0 heap at a 0x1000-byte offset, but MapViewOfFileEx
+ /// rounds down to 64KB boundaries. Linux mmap handles 4KB offsets natively.
+ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 || REX_PLATFORM_PS5
++  // reLynch: the PS5's 16 KB pages round the view down too
+   return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
+ #else
+   return 0u;
+diff --git a/include/rex/thread/fiber.h b/include/rex/thread/fiber.h
+index 64e70a7..fb1d1d6 100644
+--- a/include/rex/thread/fiber.h
++++ b/include/rex/thread/fiber.h
+@@ -14,7 +14,11 @@
+ #include <rex/platform.h>
+ #include <cstddef>
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_PS5
++// reLynch: no ucontext on the PS5 (fiber_posix.cpp switches stacks itself)
++#include <cstdint>
++#include <vector>
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+ #include <ucontext.h>
+ #include <cstdint>
+ #include <vector>
+@@ -51,6 +55,17 @@ struct Fiber {
+ #if REX_PLATFORM_WIN32
+   void* handle_ = nullptr;
+   bool is_thread_fiber_ = false;
++#elif REX_PLATFORM_PS5
++  // reLynch: the PS5's getcontext/swapcontext write Sony's ucontext_t, larger than the SDK headers' (it overran this
++  // object's heap block, 0.0.1). A fiber here is its saved stack pointer: the switch pushes the callee-saved
++  // registers on the fiber's own stack and keeps only where they are.
++  void* sp_ = nullptr;
++  std::vector<uint8_t> stack_;
++  void (*entry_)(void*) = nullptr;
++  void* arg_ = nullptr;
++  bool is_thread_fiber_ = false;
++
++  static void Trampoline();
+ #elif REX_PLATFORM_LINUX
+   ucontext_t context_{};
+   std::vector<uint8_t> stack_;
+diff --git a/include/rex/ui/surface.h b/include/rex/ui/surface.h
+index 34e1d65..913cc25 100644
+--- a/include/rex/ui/surface.h
++++ b/include/rex/ui/surface.h
+@@ -33,12 +33,15 @@ class Surface {
+     kTypeIndex_XcbWindow,
+     // Windows.
+     kTypeIndex_Win32Hwnd,
++    // PS5 (reLynch): VideoOut's display, through VK_KHR_display.
++    kTypeIndex_Ps5Display,
+   };
+   using TypeFlags = uint32_t;
+   enum : TypeFlags {
+     kTypeFlag_AndroidNativeWindow = TypeFlags(1) << kTypeIndex_AndroidNativeWindow,
+     kTypeFlag_XcbWindow = TypeFlags(1) << kTypeIndex_XcbWindow,
+     kTypeFlag_Win32Hwnd = TypeFlags(1) << kTypeIndex_Win32Hwnd,
++    kTypeFlag_Ps5Display = TypeFlags(1) << kTypeIndex_Ps5Display,
+   };
+ 
+   Surface(const Surface& surface) = delete;
+diff --git a/include/rex/ui/surface_ps5.h b/include/rex/ui/surface_ps5.h
+new file mode 100644
+index 0000000..be1535a
+--- /dev/null
++++ b/include/rex/ui/surface_ps5.h
+@@ -0,0 +1,30 @@
++/**
++ * reLynch: the PS5's one display (VideoOut). The Vulkan presenter makes it a VK_KHR_display plane surface on RADV;
++ * the size is the display mode the PS5 host chose.
++ */
++#pragma once
++
++#include <cstdint>
++
++#include <rex/ui/surface.h>
++
++namespace rex::ui {
++
++class Ps5DisplaySurface final : public Surface {
++ public:
++  Ps5DisplaySurface(uint32_t width, uint32_t height) : width_(width), height_(height) {}
++  TypeIndex GetType() const override { return kTypeIndex_Ps5Display; }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override {
++    width_out = width_;
++    height_out = height_;
++    return true;
++  }
++
++ private:
++  uint32_t width_;
++  uint32_t height_;
++};
++
++}  // namespace rex::ui
+diff --git a/include/rex/ui/vulkan/functions/instance_khr_display.inc b/include/rex/ui/vulkan/functions/instance_khr_display.inc
+new file mode 100644
+index 0000000..78aec28
+--- /dev/null
++++ b/include/rex/ui/vulkan/functions/instance_khr_display.inc
+@@ -0,0 +1,7 @@
++// VK_KHR_display functions used on the PS5 (reLynch): VideoOut through RADV's display WSI.
++XE_UI_VULKAN_FUNCTION(vkGetPhysicalDeviceDisplayPropertiesKHR)
++XE_UI_VULKAN_FUNCTION(vkGetDisplayModePropertiesKHR)
++XE_UI_VULKAN_FUNCTION(vkGetPhysicalDeviceDisplayPlanePropertiesKHR)
++XE_UI_VULKAN_FUNCTION(vkGetDisplayPlaneSupportedDisplaysKHR)
++XE_UI_VULKAN_FUNCTION(vkGetDisplayPlaneCapabilitiesKHR)
++XE_UI_VULKAN_FUNCTION(vkCreateDisplayPlaneSurfaceKHR)
+diff --git a/include/rex/ui/vulkan/instance.h b/include/rex/ui/vulkan/instance.h
+index e672629..f8213cc 100644
+--- a/include/rex/ui/vulkan/instance.h
++++ b/include/rex/ui/vulkan/instance.h
+@@ -66,6 +66,10 @@ class VulkanInstance {
+     // VK_KHR_win32_surface (#10)
+ #ifdef VK_USE_PLATFORM_WIN32_KHR
+ #include <rex/ui/vulkan/functions/instance_khr_win32_surface.inc>
++#endif
++    // VK_KHR_display (#3), the PS5's VideoOut (reLynch)
++#if REX_PLATFORM_PS5
++#include <rex/ui/vulkan/functions/instance_khr_display.inc>
+ #endif
+     // VK_KHR_get_physical_device_properties2 (#60, promoted to 1.1)
+ #include <rex/ui/vulkan/functions/instance_1_1_khr_get_physical_device_properties2.inc>
+@@ -91,6 +95,9 @@ class VulkanInstance {
+ #endif
+ #ifdef VK_USE_PLATFORM_WIN32_KHR
+     bool ext_KHR_win32_surface = false;  // #10
++#endif
++#if REX_PLATFORM_PS5
++    bool ext_KHR_display = false;  // #3 (reLynch: the PS5's VideoOut)
+ #endif
+     bool ext_1_1_KHR_get_physical_device_properties2 = false;  // #60
+     bool ext_EXT_debug_utils = false;                          // #129
+diff --git a/resources/templates/codegen/init_h.inja b/resources/templates/codegen/init_h.inja
+index 8449a0b..00f4bbb 100644
+--- a/resources/templates/codegen/init_h.inja
++++ b/resources/templates/codegen/init_h.inja
+@@ -102,7 +102,7 @@ extern PPCFuncMapping PPCFuncMappings[];
+ // Memory Access
+ //=============================================================================
+ 
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 || REX_PLATFORM_PS5  // reLynch: the PS5's 16 KB pages round the 0xE0 view down too
+ #define REX_PHYS_HOST_OFFSET(addr) (((u32)(addr) >= 0xE0000000u) ? 0x1000u : 0u)
+ #else
+ #define REX_PHYS_HOST_OFFSET(addr) 0u
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index f7d928f..3aa7ced 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -42,7 +42,79 @@ SDLAudioDriver::~SDLAudioDriver() {
+   assert_true(frames_unused_.empty());
+ }
+ 
++#if REX_PLATFORM_PS5
++// reLynch: the game's 48 kHz frames through the PS5's audio out, 16-bit stereo (the 5.1 frames folded down), as
++// reKing's ps5/audio_ps5.cpp. sceAudioOutOutput returns once the previous 256 samples (5.3 ms, one guest frame) are
++// taken, which paces the loop the way SDL's callback does: a frame played releases the guest's semaphore.
++extern "C" {
++int sceAudioOutInit(void);
++int sceAudioOutOpen(int user, int type, int index, unsigned grain, unsigned rate, unsigned format);
++int sceAudioOutOutput(int handle, const void* samples);
++int sceAudioOutSetVolume(int handle, int channel_mask, const int* volumes);
++int sceAudioOutClose(int handle);
++}
++
++void* SDLAudioDriver::Ps5OutputThread(void* p) {
++  auto* driver = static_cast<SDLAudioDriver*>(p);
++  float stereo[channel_samples_ * 2];
++  int16_t out[channel_samples_ * 2];
++  while (driver->ps5_running_.load(std::memory_order_relaxed)) {
++    float* buffer = nullptr;
++    {
++      std::unique_lock<std::mutex> guard(driver->frames_mutex_);
++      if (!driver->frames_queued_.empty()) {
++        buffer = driver->frames_queued_.front();
++        driver->frames_queued_.pop();
++      }
++    }
++    if (buffer && !REXCVAR_GET(audio_mute)) {
++      conversion::sequential_6_BE_to_interleaved_2_LE(stereo, buffer, channel_samples_);
++      const float volume = static_cast<float>(std::clamp(REXCVAR_GET(master_volume), 0.0, 1.0));
++      for (uint32_t i = 0; i < channel_samples_ * 2; ++i) {
++        out[i] = int16_t(std::clamp(stereo[i] * volume, -1.0f, 1.0f) * 32767.0f);
++      }
++    } else {
++      std::memset(out, 0, sizeof(out));
++    }
++    if (buffer) {
++      {
++        std::unique_lock<std::mutex> guard(driver->frames_mutex_);
++        driver->frames_unused_.push(buffer);
++      }
++      driver->semaphore_->Release(1, nullptr);
++    }
++    int rc = sceAudioOutOutput(driver->ps5_port_, out);
++    if (rc < 0) {
++      REXAPU_ERROR("PS5 audio out: output failed {:08X}, sound stops", uint32_t(rc));
++      break;
++    }
++  }
++  return nullptr;
++}
++#endif
++
+ bool SDLAudioDriver::Initialize() {
++#if REX_PLATFORM_PS5
++  sceAudioOutInit();  // already initialized is fine
++  // the system user (255), the main port, 256 samples a call, 48 kHz, 16-bit stereo (format 1)
++  ps5_port_ = sceAudioOutOpen(255, 0, 0, channel_samples_, frame_frequency_, 1);
++  if (ps5_port_ < 0) {
++    REXAPU_ERROR("PS5 audio out: sceAudioOutOpen failed {:08X}", uint32_t(ps5_port_));
++    return false;
++  }
++  const int unity[2] = {32768, 32768};
++  sceAudioOutSetVolume(ps5_port_, 3, unity);
++  ps5_running_ = true;
++  if (pthread_create(&ps5_thread_, nullptr, Ps5OutputThread, this) != 0) {
++    REXAPU_ERROR("PS5 audio out: no output thread");
++    ps5_running_ = false;
++    sceAudioOutClose(ps5_port_);
++    ps5_port_ = -1;
++    return false;
++  }
++  REXAPU_INFO("PS5 audio out: port {}, 48 kHz 16-bit stereo", ps5_port_);
++  return true;
++#endif
+   // Prevent SDL from interfering with timer resolution (causes FPS drops)
+   SDL_SetHintWithPriority(SDL_HINT_TIMER_RESOLUTION, "0", SDL_HINT_OVERRIDE);
+ 
+@@ -138,6 +210,13 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+ }
+ 
+ void SDLAudioDriver::Shutdown() {
++#if REX_PLATFORM_PS5
++  if (ps5_running_.exchange(false)) pthread_join(ps5_thread_, nullptr);
++  if (ps5_port_ >= 0) {
++    sceAudioOutClose(ps5_port_);
++    ps5_port_ = -1;
++  }
++#endif
+   if (sdl_stream_) {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;
+diff --git a/src/core/exception_handler_posix.cpp b/src/core/exception_handler_posix.cpp
+index 8aced51..d56e6a4 100644
+--- a/src/core/exception_handler_posix.cpp
++++ b/src/core/exception_handler_posix.cpp
+@@ -40,6 +40,49 @@ constexpr size_t kMaxHandlerCount = 8;
+ // Executed in order.
+ std::pair<ExceptionHandler::Handler, void*> handlers_[kMaxHandlerCount];
+ 
++// reLynch: register access in the signal context. Linux keeps the general registers in gregs[REG_*] and the XMM
++// registers behind fpregs; FreeBSD (the PS5) names each register (mc_rax...) and keeps the FXSAVE area, whose XMM
++// registers start 160 bytes in, in mc_fpstate.
++#if REX_PLATFORM_PS5
++typedef __register_t greg_t;
++enum {
++  REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15, REG_RDI, REG_RSI, REG_RBP, REG_RBX,
++  REG_RDX, REG_RAX, REG_RCX, REG_RSP, REG_RIP, REG_EFL, REG_ERR
++};
++static __register_t& RexGreg(mcontext_t& m, int r) {
++  switch (r) {
++    case REG_R8: return m.mc_r8;
++    case REG_R9: return m.mc_r9;
++    case REG_R10: return m.mc_r10;
++    case REG_R11: return m.mc_r11;
++    case REG_R12: return m.mc_r12;
++    case REG_R13: return m.mc_r13;
++    case REG_R14: return m.mc_r14;
++    case REG_R15: return m.mc_r15;
++    case REG_RDI: return m.mc_rdi;
++    case REG_RSI: return m.mc_rsi;
++    case REG_RBP: return m.mc_rbp;
++    case REG_RBX: return m.mc_rbx;
++    case REG_RDX: return m.mc_rdx;
++    case REG_RAX: return m.mc_rax;
++    case REG_RCX: return m.mc_rcx;
++    case REG_RSP: return m.mc_rsp;
++    case REG_EFL: return m.mc_rflags;
++    case REG_ERR: return m.mc_err;
++    case REG_RIP:
++    default: return m.mc_rip;
++  }
++}
++struct RexXmmRegister {
++  uint8_t bytes[16];
++};
++#define REX_GREG(m, r) RexGreg((m), (r))
++#define REX_XMM(m) reinterpret_cast<RexXmmRegister*>(reinterpret_cast<uint8_t*>((m).mc_fpstate) + 160)
++#else
++#define REX_GREG(m, r) (m).gregs[r]
++#define REX_XMM(m) (m).fpregs->_xmm
++#endif
++
+ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+                                      void* signal_context) {
+   mcontext_t& mcontext = reinterpret_cast<ucontext_t*>(signal_context)->uc_mcontext;
+@@ -47,27 +90,27 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+   HostThreadContext thread_context;
+ 
+ #if REX_ARCH_AMD64
+-  thread_context.rip = uint64_t(mcontext.gregs[REG_RIP]);
+-  thread_context.eflags = uint32_t(mcontext.gregs[REG_EFL]);
++  thread_context.rip = uint64_t(REX_GREG(mcontext, REG_RIP));
++  thread_context.eflags = uint32_t(REX_GREG(mcontext, REG_EFL));
+   // The REG_ order may be different than the register indices in the
+   // instruction encoding.
+-  thread_context.rax = uint64_t(mcontext.gregs[REG_RAX]);
+-  thread_context.rcx = uint64_t(mcontext.gregs[REG_RCX]);
+-  thread_context.rdx = uint64_t(mcontext.gregs[REG_RDX]);
+-  thread_context.rbx = uint64_t(mcontext.gregs[REG_RBX]);
+-  thread_context.rsp = uint64_t(mcontext.gregs[REG_RSP]);
+-  thread_context.rbp = uint64_t(mcontext.gregs[REG_RBP]);
+-  thread_context.rsi = uint64_t(mcontext.gregs[REG_RSI]);
+-  thread_context.rdi = uint64_t(mcontext.gregs[REG_RDI]);
+-  thread_context.r8 = uint64_t(mcontext.gregs[REG_R8]);
+-  thread_context.r9 = uint64_t(mcontext.gregs[REG_R9]);
+-  thread_context.r10 = uint64_t(mcontext.gregs[REG_R10]);
+-  thread_context.r11 = uint64_t(mcontext.gregs[REG_R11]);
+-  thread_context.r12 = uint64_t(mcontext.gregs[REG_R12]);
+-  thread_context.r13 = uint64_t(mcontext.gregs[REG_R13]);
+-  thread_context.r14 = uint64_t(mcontext.gregs[REG_R14]);
+-  thread_context.r15 = uint64_t(mcontext.gregs[REG_R15]);
+-  std::memcpy(thread_context.xmm_registers, mcontext.fpregs->_xmm,
++  thread_context.rax = uint64_t(REX_GREG(mcontext, REG_RAX));
++  thread_context.rcx = uint64_t(REX_GREG(mcontext, REG_RCX));
++  thread_context.rdx = uint64_t(REX_GREG(mcontext, REG_RDX));
++  thread_context.rbx = uint64_t(REX_GREG(mcontext, REG_RBX));
++  thread_context.rsp = uint64_t(REX_GREG(mcontext, REG_RSP));
++  thread_context.rbp = uint64_t(REX_GREG(mcontext, REG_RBP));
++  thread_context.rsi = uint64_t(REX_GREG(mcontext, REG_RSI));
++  thread_context.rdi = uint64_t(REX_GREG(mcontext, REG_RDI));
++  thread_context.r8 = uint64_t(REX_GREG(mcontext, REG_R8));
++  thread_context.r9 = uint64_t(REX_GREG(mcontext, REG_R9));
++  thread_context.r10 = uint64_t(REX_GREG(mcontext, REG_R10));
++  thread_context.r11 = uint64_t(REX_GREG(mcontext, REG_R11));
++  thread_context.r12 = uint64_t(REX_GREG(mcontext, REG_R12));
++  thread_context.r13 = uint64_t(REX_GREG(mcontext, REG_R13));
++  thread_context.r14 = uint64_t(REX_GREG(mcontext, REG_R14));
++  thread_context.r15 = uint64_t(REX_GREG(mcontext, REG_R15));
++  std::memcpy(thread_context.xmm_registers, REX_XMM(mcontext),
+               sizeof(thread_context.xmm_registers));
+ #elif REX_ARCH_ARM64
+   std::memcpy(thread_context.x, mcontext.regs, sizeof(thread_context.x));
+@@ -110,7 +153,7 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+ #if REX_ARCH_AMD64
+       // x86_pf_error_code::X86_PF_WRITE
+       constexpr uint64_t kX86PageFaultErrorCodeWrite = UINT64_C(1) << 1;
+-      access_violation_operation = (uint64_t(mcontext.gregs[REG_ERR]) & kX86PageFaultErrorCodeWrite)
++      access_violation_operation = (uint64_t(REX_GREG(mcontext, REG_ERR)) & kX86PageFaultErrorCodeWrite)
+                                        ? Exception::AccessViolationOperation::kWrite
+                                        : Exception::AccessViolationOperation::kRead;
+ #elif REX_ARCH_ARM64
+@@ -160,8 +203,8 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+     if (handlers_[i].first(&ex, handlers_[i].second)) {
+       // Exception handled.
+ #if REX_ARCH_AMD64
+-      mcontext.gregs[REG_RIP] = greg_t(thread_context.rip);
+-      mcontext.gregs[REG_EFL] = greg_t(thread_context.eflags);
++      REX_GREG(mcontext, REG_RIP) = greg_t(thread_context.rip);
++      REX_GREG(mcontext, REG_EFL) = greg_t(thread_context.eflags);
+       uint32_t modified_register_index;
+       // The order must match the order in X64Register.
+       static const size_t kIntRegisterMap[] = {
+@@ -171,13 +214,13 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+       uint16_t modified_int_registers_remaining = ex.modified_int_registers();
+       while (rex::bit_scan_forward(modified_int_registers_remaining, &modified_register_index)) {
+         modified_int_registers_remaining &= ~(UINT16_C(1) << modified_register_index);
+-        mcontext.gregs[kIntRegisterMap[modified_register_index]] =
++        REX_GREG(mcontext, kIntRegisterMap[modified_register_index]) =
+             thread_context.int_registers[modified_register_index];
+       }
+       uint16_t modified_xmm_registers_remaining = ex.modified_xmm_registers();
+       while (rex::bit_scan_forward(modified_xmm_registers_remaining, &modified_register_index)) {
+         modified_xmm_registers_remaining &= ~(UINT16_C(1) << modified_register_index);
+-        std::memcpy(&mcontext.fpregs->_xmm[modified_register_index],
++        std::memcpy(&REX_XMM(mcontext)[modified_register_index],
+                     &thread_context.xmm_registers[modified_register_index], sizeof(vec128_t));
+       }
+ #elif REX_ARCH_ARM64
+diff --git a/src/core/fiber_posix.cpp b/src/core/fiber_posix.cpp
+index e7c53fd..3e55fe4 100644
+--- a/src/core/fiber_posix.cpp
++++ b/src/core/fiber_posix.cpp
+@@ -10,7 +10,120 @@
+  */
+ 
+ #include <rex/platform.h>
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_PS5
++// reLynch: fibers on the PS5 without ucontext. The PS5's getcontext/swapcontext (in the system library) write Sony's
++// ucontext_t, which is larger than the SDK headers' struct, so getcontext overran the Fiber's heap block. Here a
++// fiber is a stack pointer: rex_ps5_fiber_switch pushes the registers the x86-64 System V ABI has a callee keep
++// (rbx, rbp, r12-r15, and the MXCSR and x87 control words), stores the stack pointer, loads the other fiber's, and
++// pops its registers. Everything else is the caller's to save, which the compiler does around the call.
++
++#include <rex/thread/fiber.h>
++
++#include <cassert>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++extern "C" void rex_ps5_fiber_switch(void** save_sp, void* load_sp);
++
++// The stack it leaves, from the saved stack pointer up: [MXCSR (4 bytes), x87 control word (2), unused (2)], r15,
++// r14, r13, r12, rbx, rbp, then the address to return to.
++asm(R"(
++    .text
++    .p2align 4
++    .globl rex_ps5_fiber_switch
++    .hidden rex_ps5_fiber_switch
++    .type rex_ps5_fiber_switch, @function
++rex_ps5_fiber_switch:
++    pushq %rbp
++    pushq %rbx
++    pushq %r12
++    pushq %r13
++    pushq %r14
++    pushq %r15
++    subq $8, %rsp
++    stmxcsr (%rsp)
++    fnstcw 4(%rsp)
++    movq %rsp, (%rdi)
++    movq %rsi, %rsp
++    ldmxcsr (%rsp)
++    fldcw 4(%rsp)
++    addq $8, %rsp
++    popq %r15
++    popq %r14
++    popq %r13
++    popq %r12
++    popq %rbx
++    popq %rbp
++    ret
++    .size rex_ps5_fiber_switch, .-rex_ps5_fiber_switch
++)");
++
++namespace rex::thread {
++
++thread_local Fiber* Fiber::tls_current_ = nullptr;
++
++Fiber* Fiber::ConvertCurrentThread() {
++  // the thread's own stack: its stack pointer is saved the first time it switches away
++  auto* f = new Fiber();
++  f->is_thread_fiber_ = true;
++  tls_current_ = f;
++  return f;
++}
++
++Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
++  auto* f = new Fiber();
++  f->entry_ = entry;
++  f->arg_ = arg;
++  f->stack_.resize(stack_size < 64 * 1024 ? 64 * 1024 : stack_size);
++
++  // A first switch to the fiber pops this frame and returns into Trampoline as if it had been called: at its first
++  // instruction the stack pointer is 8 past a 16-byte boundary, the slot above holding a null return address (the
++  // end of the stack for an unwinder). The fiber starts with the creating thread's floating-point control words.
++  const uintptr_t top = (reinterpret_cast<uintptr_t>(f->stack_.data()) + f->stack_.size()) & ~uintptr_t(15);
++  auto* frame = reinterpret_cast<uint64_t*>(top - 72);
++  uint32_t mxcsr;
++  uint16_t fcw;
++  asm volatile("stmxcsr %0" : "=m"(mxcsr));
++  asm volatile("fnstcw %0" : "=m"(fcw));
++  frame[0] = 0;
++  std::memcpy(&frame[0], &mxcsr, sizeof(mxcsr));
++  std::memcpy(reinterpret_cast<uint8_t*>(&frame[0]) + 4, &fcw, sizeof(fcw));
++  for (int i = 1; i <= 6; ++i) frame[i] = 0;  // r15, r14, r13, r12, rbx, rbp
++  frame[7] = reinterpret_cast<uintptr_t>(&Fiber::Trampoline);
++  frame[8] = 0;
++  f->sp_ = frame;
++  return f;
++}
++
++/*static*/ void Fiber::Trampoline() {
++  // tls_current_ was updated by SwitchTo before the switch returned here.
++  Fiber* f = tls_current_;
++  f->entry_(f->arg_);
++  // A fiber's entry must not return (as with ucontext and no uc_link, the thread would end): there is nothing to
++  // return to.
++  std::abort();
++}
++
++void Fiber::SwitchTo(Fiber* target) {
++  Fiber* from = tls_current_;
++  tls_current_ = target;
++  rex_ps5_fiber_switch(&from->sp_, target->sp_);
++}
++
++void Fiber::Destroy() {
++  // Thread fibers are destroyed from the owning thread itself.
++  if (is_thread_fiber_) {
++    tls_current_ = nullptr;
++  } else {
++    assert(this != tls_current_ && "Destroy called on the currently running fiber");
++  }
++  delete this;
++}
++
++}  // namespace rex::thread
++
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+ 
+ #include <rex/thread/fiber.h>
+ 
+@@ -75,4 +188,4 @@ void Fiber::Destroy() {
+ 
+ }  // namespace rex::thread
+ 
+-#endif  // REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#endif  // REX_PLATFORM_PS5, REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index 00648e4..c389c09 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -51,6 +51,10 @@ std::filesystem::path to_path(const std::u16string_view source) {
+ namespace filesystem {
+ 
+ std::filesystem::path GetExecutablePath() {
++#if REX_PLATFORM_PS5
++  // reLynch: no /proc on the PS5; the app's folder for everything it keeps is /data/relynch
++  return "/data/relynch/relynch";
++#endif
+   char buff[FILENAME_MAX] = "";
+   readlink("/proc/self/exe", buff, FILENAME_MAX);
+   std::string s(buff);
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+index fce701e..ca73d08 100644
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -26,6 +26,14 @@
+ #include <rex/platform.h>
+ #include <rex/string.h>
+ 
++#if REX_PLATFORM_PS5
++#include <algorithm>
++#include <mutex>
++#include <vector>
++
++#include <ps5platform/shm.h>
++#endif
++
+ #if REX_PLATFORM_ANDROID
+ #include <string.h>
+ 
+@@ -201,8 +209,65 @@ static PageAccess PermsToPageAccess(const char perms[5]) {
+ }  // namespace
+ #endif  // REX_PLATFORM_LINUX
+ 
++#if REX_PLATFORM_PS5
++// reLynch: the guest's memory on the PS5. A title can't create POSIX shared memory of gigabytes (its views are charged
++// to the few hundred MB of flexible memory), so the "file mapping" is one direct-memory object (ps5platform/shm.h,
++// as reKing's and the platform's emulator arenas do), mapped into a reserved range at each of Xenia's views. Its
++// pages are always backed; commit, decommit and release inside the views are protection changes, as on Linux once
++// the views exist. Host pages are 16 KB: a protection change is widened to whole pages when it grants access and
++// narrowed to whole pages when it takes access away, so a neighbour guest page never loses access it had.
++namespace {
++std::mutex ps5_lock;
++std::vector<ps5_shm> ps5_objects;  // FileMappingHandle = index; destroyed entries have bytes == 0
++struct Ps5View {
++  uintptr_t begin, end;
++};
++std::vector<Ps5View> ps5_views;
++
++bool Ps5InView(const void* address, size_t length) {
++  const uintptr_t begin = reinterpret_cast<uintptr_t>(address), end = begin + length;
++  std::lock_guard<std::mutex> lock(ps5_lock);
++  for (const Ps5View& v : ps5_views) {
++    if (begin >= v.begin && end <= v.end) return true;
++  }
++  return false;
++}
++
++// whole host pages: outward when the change grants access, inward when it removes it
++bool Ps5Protect(void* address, size_t length, int prot) {
++  const uintptr_t page = uintptr_t(page_size());
++  uintptr_t begin = reinterpret_cast<uintptr_t>(address), end = begin + length;
++  if (prot == PROT_NONE || !(prot & PROT_WRITE)) {
++    begin = (begin + page - 1) & ~(page - 1);
++    end &= ~(page - 1);
++  } else {
++    begin &= ~(page - 1);
++    end = (end + page - 1) & ~(page - 1);
++  }
++  if (end <= begin) return true;
++  return mprotect(reinterpret_cast<void*>(begin), end - begin, prot) == 0;
++}
++}  // namespace
++
++// The range Xenia's views go into: reserved outside the GPU window, near the hint when it is free
++void* ReserveGuestArena(size_t length) {
++  void* base = nullptr;
++  if (ps5_vrange_reserve(length, reinterpret_cast<void*>(0x100000000ull), 0x10000, &base) != 0) return nullptr;
++  return base;
++}
++
++void ReleaseGuestArena(void* base, size_t length) { ps5_vrange_release(base, length); }
++#endif
++
+ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_type,
+                  PageAccess access) {
++#if REX_PLATFORM_PS5
++  if (base_address && Ps5InView(base_address, length)) {
++    // the views are backed throughout: a reserve keeps the range as it is, a commit sets its access
++    if (allocation_type == AllocationType::kReserve) return base_address;
++    return Ps5Protect(base_address, length, int(ToPosixProtectFlags(access))) ? base_address : nullptr;
++  }
++#endif
+   // Emulates Windows VirtualAlloc behavior:
+   // - Reserve: create PROT_NONE mapping to hold address space
+   // - Commit on existing reservation: mprotect to enable access (EEXIST path)
+@@ -257,6 +322,10 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
+ }
+ 
+ bool DeallocFixed(void* base_address, size_t length, DeallocationType deallocation_type) {
++#if REX_PLATFORM_PS5
++  // in a view, decommit and release take the access away (the view and its memory stay)
++  if (base_address && Ps5InView(base_address, length)) return Ps5Protect(base_address, length, PROT_NONE);
++#endif
+   switch (deallocation_type) {
+     case DeallocationType::kDecommit: {
+       // Decommit: remove access first, then release physical pages
+@@ -283,7 +352,12 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
+     *out_old_access = PageAccess::kNoAccess;
+   }
+ 
+-#if REX_PLATFORM_LINUX
++#if REX_PLATFORM_PS5
++  // no /proc to read the old access from (callers on the PS5 get kNoAccess); 16 KB pages as above
++  if (base_address && Ps5InView(base_address, length)) {
++    return Ps5Protect(base_address, length, int(ToPosixProtectFlags(access)));
++  }
++#elif REX_PLATFORM_LINUX
+   // NOTE(tomc): we may want to look at doing this differently. it should work for now
+   //             but there is a TOCTOU window between reading and changing.
+   //             This really shouldn't be an issue since VirtualProtect on Windows isn't truly
+@@ -302,7 +376,7 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
+ }
+ 
+ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+-#if !REX_PLATFORM_LINUX
++#if !REX_PLATFORM_LINUX || REX_PLATFORM_PS5
+   access_out = PageAccess::kNoAccess;
+   length = 0;
+   return false;
+@@ -325,7 +399,24 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+ 
+ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+                                           PageAccess access, bool commit) {
+-#if REX_PLATFORM_ANDROID
++#if REX_PLATFORM_PS5
++  (void)path;
++  (void)access;
++  (void)commit;
++  ps5_shm shm{};
++  if (ps5_shm_create(length, &shm) != 0) return kFileMappingHandleInvalid;
++  // direct memory can come back holding what an earlier process left in it: clear it through a temporary view
++  void* view = nullptr;
++  if (ps5_shm_map(&shm, 0, shm.bytes, nullptr, PS5_SHM_READ | PS5_SHM_WRITE, 0, &view) != 0 || !view) {
++    ps5_shm_destroy(&shm);
++    return kFileMappingHandleInvalid;
++  }
++  std::memset(view, 0, shm.bytes);
++  ps5_shm_unmap(view, shm.bytes, 0);
++  std::lock_guard<std::mutex> lock(ps5_lock);
++  ps5_objects.push_back(shm);
++  return static_cast<FileMappingHandle>(ps5_objects.size() - 1);
++#elif REX_PLATFORM_ANDROID
+   // TODO(Triang3l): Check if memfd can be used instead on API 30+.
+   if (android_ASharedMemory_create_) {
+     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
+@@ -382,6 +473,15 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
+ }
+ 
+ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
++#if REX_PLATFORM_PS5
++  (void)path;
++  std::lock_guard<std::mutex> lock(ps5_lock);
++  if (handle >= 0 && size_t(handle) < ps5_objects.size() && ps5_objects[size_t(handle)].bytes) {
++    ps5_shm_destroy(&ps5_objects[size_t(handle)]);
++    ps5_objects[size_t(handle)].bytes = 0;
++  }
++  return;
++#endif
+   close(static_cast<int>(handle));
+ #if !REX_PLATFORM_ANDROID
+   auto full_path = MakeShmName(path);
+@@ -391,6 +491,30 @@ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::pat
+ 
+ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
+                   size_t file_offset) {
++#if REX_PLATFORM_PS5
++  ps5_shm shm{};
++  {
++    std::lock_guard<std::mutex> lock(ps5_lock);
++    if (handle < 0 || size_t(handle) >= ps5_objects.size() || !ps5_objects[size_t(handle)].bytes) return nullptr;
++    shm = ps5_objects[size_t(handle)];
++  }
++  // views are mapped read-write and given their access afterwards (the platform refuses execute at map time)
++  void* view = nullptr;
++  if (ps5_shm_map(&shm, file_offset, length, base_address, PS5_SHM_READ | PS5_SHM_WRITE,
++                  base_address ? PS5_SHM_FIXED : 0u, &view) != 0 || !view) {
++    return nullptr;
++  }
++  if (base_address && view != base_address) {
++    ps5_shm_unmap(view, length, 0);
++    return nullptr;
++  }
++  if (access != PageAccess::kReadWrite) {
++    mprotect(view, length, int(ToPosixProtectFlags(access)));
++  }
++  std::lock_guard<std::mutex> lock(ps5_lock);
++  ps5_views.push_back({reinterpret_cast<uintptr_t>(view), reinterpret_cast<uintptr_t>(view) + length});
++  return view;
++#endif
+   // file_offset must be page-aligned
+   const size_t page = page_size();
+   if (file_offset % page != 0) {
+@@ -423,6 +547,18 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
+ }
+ 
+ bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
++#if REX_PLATFORM_PS5
++  (void)handle;
++  {
++    std::lock_guard<std::mutex> lock(ps5_lock);
++    const uintptr_t begin = reinterpret_cast<uintptr_t>(base_address);
++    ps5_views.erase(std::remove_if(ps5_views.begin(), ps5_views.end(),
++                                   [begin](const Ps5View& v) { return v.begin == begin; }),
++                    ps5_views.end());
++  }
++  // the range stays reserved: the arena is released as a whole
++  return ps5_shm_unmap(base_address, length, PS5_SHM_KEEP_RESERVED) == 0;
++#endif
+   return munmap(base_address, length) == 0;
+ }
+ 
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index e10e30b..dd17f21 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -24,7 +24,9 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ 
+ #include <pthread.h>
+ #include <semaphore.h>
++#if !REX_PLATFORM_PS5  // reLynch: no eventfd on the PS5 (and nothing here uses it)
+ #include <sys/eventfd.h>
++#endif
+ #include <sys/syscall.h>
+ #include <sys/time.h>
+ #include <sys/types.h>
+@@ -44,6 +46,21 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #include <rex/string/util.h>
+ #endif
+ 
++#if REX_PLATFORM_PS5
++// reLynch: FreeBSD's names for the thread name calls, and thread ids without syscall(SYS_gettid) (a PS5 app may not
++// issue syscalls itself)
++#include <pthread_np.h>
++static inline int rex_pthread_getname_np(pthread_t thread, char* name, size_t size) {
++  pthread_get_name_np(thread, name, size);
++  return 0;
++}
++#define pthread_getname_np rex_pthread_getname_np
++#define pthread_setname_np pthread_set_name_np
++// FreeBSD's CPU sets: cpuset_t from <sys/cpuset.h>, with the same CPU_* macros
++#include <sys/cpuset.h>
++#define cpu_set_t cpuset_t
++#endif
++
+ #if REX_PLATFORM_LINUX
+ // SIGEV_THREAD_ID in timer_create(...) is a Linux extension
+ #define REX_HAS_SIGEV_THREAD_ID 1
+@@ -145,7 +162,11 @@ void EnableAffinityConfiguration() {}
+ // uint64_t ticks() { return mach_absolute_time(); }
+ 
+ uint32_t current_thread_system_id() {
++#if REX_PLATFORM_PS5
++  return static_cast<uint32_t>(pthread_getthreadid_np());
++#else
+   return static_cast<uint32_t>(syscall(SYS_gettid));
++#endif
+ }
+ 
+ void MaybeYield() {
+@@ -687,7 +708,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
+   }
+ #endif
+ 
++#if REX_PLATFORM_PS5
++  // reLynch: pthread_t is a pointer on FreeBSD
++  uint32_t system_id() const { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(thread_)); }
++#else
+   uint32_t system_id() const { return static_cast<uint32_t>(thread_); }
++#endif
+ 
+   uint64_t affinity_mask() {
+     WaitStarted();
+@@ -784,6 +810,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ #if REX_PLATFORM_ANDROID
+     int result = sigqueue(pthread_gettid_np(thread_),
+                           GetSystemSignal(SignalType::kThreadUserCallback), value);
++#elif REX_PLATFORM_PS5
++    // reLynch: FreeBSD has no pthread_sigqueue; the signal is only a wakeup hint, so its value is not needed
++    (void)value;
++    int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
+ #else
+     int result = pthread_sigqueue(thread_, GetSystemSignal(SignalType::kThreadUserCallback), value);
+ #endif
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index e132acb..f0445a8 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -159,9 +159,25 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
+   return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+ }
+ 
++#if REX_PLATFORM_PS5
++namespace ps5 {
++// reLynch's ps5/input_ps5.cpp: the DualSense through libScePad
++std::unique_ptr<InputDriver> CreatePs5InputDriver();
++}  // namespace ps5
++#endif
++
+ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+   auto input = std::make_unique<InputSystem>(nullptr);
+ 
++#if REX_PLATFORM_PS5
++  if (!tool_mode) {
++    auto ps5_driver = ps5::CreatePs5InputDriver();
++    if (ps5_driver->Setup() == X_STATUS_SUCCESS) {
++      input->AddDriver(std::move(ps5_driver));
++    }
++  }
++#endif
++
+   if (!tool_mode) {
+ #if REX_PLATFORM_WIN32
+     if (REXCVAR_GET(input_backend) == "xinput") {
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index 4c9d2e0..e9dbd87 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -45,7 +45,12 @@ set(REXSYSTEM_SOURCES
+     xex_module.cpp
+ )
+ 
+-add_library(rexruntime SHARED ${REXSYSTEM_SOURCES})
++if(REXGLUE_PS5)
++    # reLynch: a PS5 app is one static program (no shared libraries)
++    add_library(rexruntime STATIC ${REXSYSTEM_SOURCES})
++else()
++    add_library(rexruntime SHARED ${REXSYSTEM_SOURCES})
++endif()
+ add_library(rex::runtime ALIAS rexruntime)
+ add_library(rex::system ALIAS rexruntime)
+ add_library(rex::kernel ALIAS rexruntime)
+diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
+index 67f7070..033129d 100644
+--- a/src/system/function_dispatcher.cpp
++++ b/src/system/function_dispatcher.cpp
+@@ -22,6 +22,12 @@
+ #include <rex/runtime.h>
+ #include <rex/system/function_dispatcher.h>
+ #include <rex/system/thread_state.h>
++#if REX_PLATFORM_PS5
++#include <cstring>
++#include <string>
++#include <fmt/format.h>
++#include <rex/system/xmemory.h>
++#endif
+ 
+ namespace rex::runtime {
+ 
+@@ -35,6 +41,61 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
+ }  // namespace
+ 
+ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
++#if REX_PLATFORM_PS5
++  // reLynch: the guest's registers at the bad call, for finding where the target was read from (the caller's frame
++  // shows in crash.txt; these show the object it loaded the pointer from)
++  REXLOG_CRITICAL(
++      "invalid call: target 0x{:08X} lr 0x{:08X} ctr 0x{:08X} r1 0x{:08X} | r3 0x{:08X} r4 0x{:08X} r5 0x{:08X} "
++      "r6 0x{:08X} r7 0x{:08X} r8 0x{:08X} r9 0x{:08X} r10 0x{:08X} r11 0x{:08X} r12 0x{:08X} | r26 0x{:08X} "
++      "r27 0x{:08X} r28 0x{:08X} r29 0x{:08X} r30 0x{:08X} r31 0x{:08X}",
++      ctx.last_indirect_target, uint32_t(ctx.lr), ctx.ctr.u32, ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
++      ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32, ctx.r11.u32, ctx.r12.u32, ctx.r26.u32,
++      ctx.r27.u32, ctx.r28.u32, ctx.r29.u32, ctx.r30.u32, ctx.r31.u32);
++  if (Runtime* runtime = Runtime::instance(); runtime && runtime->memory()) {
++    memory::Memory* mem = runtime->memory();
++    // guest words as the guest sees them (big-endian), only from pages its heap says are readable
++    auto word = [&](uint32_t a, uint32_t* out) {
++      memory::BaseHeap* heap = mem->LookupHeap(a);
++      uint32_t protect = 0;
++      if (!heap || !heap->QueryProtect(a, &protect) || !(protect & memory::kMemoryProtectRead)) return false;
++      uint32_t v;
++      std::memcpy(&v, mem->TranslateVirtual(a), 4);
++      *out = __builtin_bswap32(v);
++      return true;
++    };
++    auto dump = [&](const char* what, uint32_t a, int words) {
++      for (int row = 0; row < words; row += 8) {
++        std::string line;
++        for (int i = row; i < row + 8 && i < words; ++i) {
++          uint32_t v;
++          line += word(a + 4 * i, &v) ? fmt::format(" {:08X}", v) : std::string(" --------");
++        }
++        REXLOG_CRITICAL("invalid call: {} {:08X}:{}", what, a + 4 * row, line);
++      }
++    };
++    // the object the worker read the target from, and what it was reading (r5): when r5 is in physical memory,
++    // the same bytes through every view of it, which must agree (one direct-memory object mapped several times)
++    dump("r31", ctx.r31.u32, 32);
++    dump("r31+320", ctx.r31.u32 + 320, 16);
++    const uint32_t at = ctx.r5.u32 & ~31u;
++    dump("r5-64", at - 64, 32);
++    if (at >= 0xA0000000u) {
++      const uint32_t physical = mem->GetPhysicalAddress(at);
++      std::string raw;
++      for (int i = 0; i < 16; ++i) {
++        uint32_t v;
++        std::memcpy(&v, mem->TranslatePhysical(physical + 4 * i), 4);
++        raw += fmt::format(" {:08X}", __builtin_bswap32(v));
++      }
++      REXLOG_CRITICAL("invalid call: physical {:08X} (raw view):{}", physical, raw);
++      dump("as A0", 0xA0000000u + physical, 16);
++      dump("as C0", 0xC0000000u + physical, 16);
++      if (physical >= 0x1000u) dump("as E0", 0xE0000000u + physical - 0x1000u, 16);
++      REXLOG_CRITICAL("invalid call: host {:p} (r5's view) {:p} (raw)", static_cast<void*>(mem->TranslateVirtual(at)),
++                      static_cast<void*>(mem->TranslatePhysical(physical)));
++    }
++  }
++#endif
+   REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
+             ctx.last_indirect_target);
+ }
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index ca7f4e8..01f4c27 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -145,6 +145,19 @@ bool Memory::Initialize() {
+   // Attempt to create our views. This may fail at the first address
+   // we pick, so try a few times.
+   mapping_base_ = 0;
++#if REX_PLATFORM_PS5
++  // reLynch: on the PS5 the views go into one reserved range (4 GB of views and 512 MB of physical memory)
++  {
++    constexpr size_t kArenaSize = 0x120000000ull;
++    auto arena = static_cast<uint8_t*>(rex::memory::ReserveGuestArena(kArenaSize));
++    if (arena && !MapViews(arena)) {
++      mapping_base_ = arena;
++      REXSYS_INFO("Guest memory: views at {:p} (PS5 direct memory)", static_cast<void*>(arena));
++    } else if (arena) {
++      rex::memory::ReleaseGuestArena(arena, kArenaSize);
++    }
++  }
++#else
+   for (size_t n = 32; n < 64; n++) {
+     auto mapping_base = reinterpret_cast<uint8_t*>(1ull << n);
+     if (!MapViews(mapping_base)) {
+@@ -152,6 +165,7 @@ bool Memory::Initialize() {
+       break;
+     }
+   }
++#endif
+   if (!mapping_base_) {
+     REXSYS_ERROR("Unable to find a continuous block in the 64bit address space.");
+     assert_always();
+diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
+index 1e8374c..6892217 100644
+--- a/src/system/xsocket.cpp
++++ b/src/system/xsocket.cpp
+@@ -49,7 +49,8 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
+ 
+   if (proto == Protocol::IPPROTO_VDP) {
+     // VDP is a layer on top of UDP.
+-    proto = Protocol::IPPROTO_UDP;
++    // reLynch: 17 is IPPROTO_UDP, written out because FreeBSD (the PS5) defines IPPROTO_UDP as a macro
++    proto = static_cast<decltype(proto)>(17);
+   }
+ 
+   native_handle_ = socket(af, type, proto);
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 18ad4ad..b5970d5 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -61,6 +61,9 @@ if(WIN32)
+         window_win.cpp
+         windowed_app_context_win.cpp
+     )
++elseif(REXGLUE_PS5)
++    # PS5 (reLynch): no desktop window; the PS5 host supplies the window and app context (VideoOut, ps5/)
++    set(REXUI_PLATFORM_SOURCES)
+ else()
+     set(REXUI_PLATFORM_SOURCES
+         surface_gnulinux.cpp
+@@ -136,6 +139,8 @@ if(WIN32)
+         dwmapi
+         Shcore
+     )
++elseif(REXGLUE_PS5)
++    # PS5 (reLynch): no GTK or X11
+ else()
+     find_package(PkgConfig REQUIRED)
+     pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+index 0d2ded3..5513186 100644
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -27,6 +27,11 @@ namespace rex {
+ namespace ui {
+ namespace vulkan {
+ 
++#if REX_PLATFORM_PS5
++// reLynch: RADV's ICD entry point, linked into the PS5 app
++extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
++#endif
++
+ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+                                                        const bool try_enable_validation) {
+   std::unique_ptr<VulkanInstance> vulkan_instance(new VulkanInstance());
+@@ -40,6 +45,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   Functions& ifn = vulkan_instance->functions_;
+ 
+   bool functions_loaded = true;
++#if REX_PLATFORM_PS5
++  // reLynch: RADV is linked into the app and exports only its ICD entry point; Mesa dispatches physical device and
++  // device commands itself, so the pointers it returns serve every handle without a loader (as in reKing).
++  // vkDestroyInstance comes with the instance's functions once the instance exists.
++  ifn.vkGetInstanceProcAddr = vk_icdGetInstanceProcAddr;
++  ifn.vkDestroyInstance = nullptr;
++#else
+   if (!vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader)) {
+     REXLOG_ERROR("Failed to load {}", platform::lib_names::kVulkanLoader);
+     return nullptr;
+@@ -53,6 +65,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     REXLOG_ERROR("Failed to get Vulkan loader function pointers");
+     return nullptr;
+   }
++#endif  // REX_PLATFORM_PS5
+ 
+   // Load global functions.
+ 
+@@ -116,6 +129,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     // #10.
+     requested_extensions.emplace("VK_KHR_win32_surface",
+                                  &vulkan_instance->extensions_.ext_KHR_win32_surface);
++#endif
++#if REX_PLATFORM_PS5
++    // #3 (reLynch): the PS5's VideoOut.
++    requested_extensions.emplace("VK_KHR_display", &vulkan_instance->extensions_.ext_KHR_display);
+ #endif
+   }
+ 
+@@ -336,6 +353,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     return nullptr;
+   }
+ 
++#if REX_PLATFORM_PS5
++  // reLynch: there is no loader to take vkDestroyInstance from (see above)
++  ifn.vkDestroyInstance =
++      PFN_vkDestroyInstance(ifn.vkGetInstanceProcAddr(vulkan_instance->instance_, "vkDestroyInstance"));
++  functions_loaded &= ifn.vkDestroyInstance != nullptr;
++#endif
++
+   // Load instance functions.
+ 
+ #define XE_UI_VULKAN_FUNCTION(name)                                                            \
+@@ -379,6 +403,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   if (vulkan_instance->extensions_.ext_KHR_win32_surface) {
+ #include <rex/ui/vulkan/functions/instance_khr_win32_surface.inc>
+   }
++#endif
++#if REX_PLATFORM_PS5
++  if (vulkan_instance->extensions_.ext_KHR_display) {
++#include <rex/ui/vulkan/functions/instance_khr_display.inc>
++  }
+ #endif
+   if (vulkan_instance->extensions_.ext_KHR_surface) {
+ #include <rex/ui/vulkan/functions/instance_khr_surface.inc>
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index 30bafba..9dd06ad 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -42,6 +42,9 @@
+ #if REX_PLATFORM_WIN32
+ #include <rex/ui/surface_win.h>
+ #endif
++#if REX_PLATFORM_PS5
++#include <rex/ui/surface_ps5.h>
++#endif
+ 
+ REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
+                     "Clear render pass during presentation");
+@@ -434,6 +437,11 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+   if (instance_extensions.ext_KHR_win32_surface) {
+     type_flags |= Surface::kTypeFlag_Win32Hwnd;
+   }
++#endif
++#if REX_PLATFORM_PS5
++  if (instance_extensions.ext_KHR_display) {
++    type_flags |= Surface::kTypeFlag_Ps5Display;
++  }
+ #endif
+   return type_flags;
+ }
+@@ -823,6 +831,89 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+         vulkan_surface_create_result = ifn.vkCreateWin32SurfaceKHR(
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
++#endif
++#if REX_PLATFORM_PS5
++      case Surface::kTypeIndex_Ps5Display: {
++        // reLynch: VideoOut's display through VK_KHR_display, as reKing (and reUndr's SDL_ps5vulkan.c, MIT,
++        // bystritskiy) do: the display's mode closest to the surface's size, on the first plane that shows it.
++        vulkan_surface_create_result = VK_ERROR_INITIALIZATION_FAILED;
++        const VkPhysicalDevice gpu = vulkan_device_->physical_device();
++        uint32_t display_count = 0;
++        ifn.vkGetPhysicalDeviceDisplayPropertiesKHR(gpu, &display_count, nullptr);
++        std::vector<VkDisplayPropertiesKHR> displays(display_count);
++        if (display_count) {
++          ifn.vkGetPhysicalDeviceDisplayPropertiesKHR(gpu, &display_count, displays.data());
++        }
++        if (!display_count) {
++          REXLOG_ERROR("VulkanPresenter: VideoOut has no display");
++          break;
++        }
++        const VkDisplayKHR display = displays[0].display;
++        uint32_t mode_count = 0;
++        ifn.vkGetDisplayModePropertiesKHR(gpu, display, &mode_count, nullptr);
++        std::vector<VkDisplayModePropertiesKHR> modes(mode_count);
++        if (mode_count) {
++          ifn.vkGetDisplayModePropertiesKHR(gpu, display, &mode_count, modes.data());
++        }
++        if (!mode_count) {
++          REXLOG_ERROR("VulkanPresenter: VideoOut has no display modes");
++          break;
++        }
++        size_t best_mode = 0;
++        uint64_t best_distance = UINT64_MAX;
++        for (size_t i = 0; i < modes.size(); ++i) {
++          const VkExtent2D& extent = modes[i].parameters.visibleRegion;
++          const int64_t dw = int64_t(extent.width) - int64_t(new_surface_width);
++          const int64_t dh = int64_t(extent.height) - int64_t(new_surface_height);
++          const uint64_t distance = uint64_t(dw * dw + dh * dh);
++          if (distance < best_distance) {
++            best_distance = distance;
++            best_mode = i;
++          }
++        }
++        const VkDisplayModePropertiesKHR& mode = modes[best_mode];
++        uint32_t plane_count = 0;
++        ifn.vkGetPhysicalDeviceDisplayPlanePropertiesKHR(gpu, &plane_count, nullptr);
++        int plane = -1;
++        for (uint32_t i = 0; i < plane_count && plane < 0; ++i) {
++          uint32_t supported_count = 0;
++          if (ifn.vkGetDisplayPlaneSupportedDisplaysKHR(gpu, i, &supported_count, nullptr) != VK_SUCCESS ||
++              !supported_count) {
++            continue;
++          }
++          std::vector<VkDisplayKHR> supported(supported_count);
++          ifn.vkGetDisplayPlaneSupportedDisplaysKHR(gpu, i, &supported_count, supported.data());
++          for (VkDisplayKHR d : supported) {
++            if (d == display) {
++              plane = int(i);
++              break;
++            }
++          }
++        }
++        if (plane < 0) {
++          REXLOG_ERROR("VulkanPresenter: no plane shows VideoOut's display");
++          break;
++        }
++        VkDisplayPlaneCapabilitiesKHR plane_caps = {};
++        ifn.vkGetDisplayPlaneCapabilitiesKHR(gpu, mode.displayMode, uint32_t(plane), &plane_caps);
++        VkDisplaySurfaceCreateInfoKHR surface_create_info = {};
++        surface_create_info.sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR;
++        surface_create_info.displayMode = mode.displayMode;
++        surface_create_info.planeIndex = uint32_t(plane);
++        surface_create_info.planeStackIndex = 0;
++        surface_create_info.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++        surface_create_info.globalAlpha = 1.0f;
++        surface_create_info.alphaMode =
++            (plane_caps.supportedAlpha & VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR)
++                ? VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR
++                : VK_DISPLAY_PLANE_ALPHA_GLOBAL_BIT_KHR;
++        surface_create_info.imageExtent = mode.parameters.visibleRegion;
++        vulkan_surface_create_result = ifn.vkCreateDisplayPlaneSurfaceKHR(
++            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
++        REXLOG_INFO("VulkanPresenter: VideoOut {}x{} at {}.{:03} Hz, plane {}",
++                    surface_create_info.imageExtent.width, surface_create_info.imageExtent.height,
++                    mode.parameters.refreshRate / 1000, mode.parameters.refreshRate % 1000, plane);
++      } break;
+ #endif
+       default:
+         assert_unhandled_case(surface_type);
+diff --git a/thirdparty/crypto/sha256.cpp b/thirdparty/crypto/sha256.cpp
+index f63fb2a..9ad8ae1 100644
+--- a/thirdparty/crypto/sha256.cpp
++++ b/thirdparty/crypto/sha256.cpp
+@@ -9,8 +9,12 @@
+ 
+ // big endian architectures need #define __BYTE_ORDER __BIG_ENDIAN
+ #ifndef _MSC_VER
++#if defined(__PROSPERO__) || defined(__FreeBSD__)
++#include <sys/endian.h>  // reLynch: FreeBSD / PS5
++#else
+ #include <endian.h>
+ #endif
++#endif
+ 
+ namespace sha256 {
+ 
+diff --git a/thirdparty/renderdoc/renderdoc_app.h b/thirdparty/renderdoc/renderdoc_app.h
+index da323e9..fcfa09d 100644
+--- a/thirdparty/renderdoc/renderdoc_app.h
++++ b/thirdparty/renderdoc/renderdoc_app.h
+@@ -30,7 +30,7 @@
+ 
+ #if defined(WIN32) || defined(_WIN32)
+ 	#define RENDERDOC_CC __cdecl
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(__PROSPERO__)  // reLynch: PS5
+ 	#define RENDERDOC_CC
+ #else
+ 	#error "Unknown platform"
