@@ -4,8 +4,10 @@
 
 - The recompiler gets through the whole of `default.xex` (title ID 534307F8, no title update), and the generated code
   compiles. Built for Linux, the game boots to its main menu with the right picture, and the
-  menus answer to the controller. Some runs stay at the "Buffering" loading screen (docs/PORTING.md). Not built for the PS5
-  yet.
+  first level loads and plays its opening scenes. It builds for the PS5 too, but hasn't run on one yet.
+- `game/src/kl2_scripts.cpp`: the game's script coroutines run on host fibers; loading a level crashed without it.
+- From reEye: the fix for suspended threads that never started (the game stayed at "Buffering"), the guest clock, the
+  log lines for unhandled faults, the GPU counters and the toolchain setup fixes.
 - `game/kl2_config.toml`: the one analysis error and a function that was cut in two; setjmp and longjmp in the manifest.
 - `game/kl2_functions.toml`: leaf functions only reached through pointers, which the recompiler's analysis misses.
 - `patches/rexglue-recompiler.patch`: the `ldbrx` instruction, and `vspltw128` with a word index above 3.

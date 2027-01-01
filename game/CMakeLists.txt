@@ -11,6 +11,7 @@ include(generated/rexglue.cmake)
 
 set(KL2_SOURCES
     src/main.cpp
+    src/kl2_scripts.cpp
 )
 
 if(WIN32)

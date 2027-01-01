@@ -20,3 +20,18 @@
 # [[invalid_instructions]]
 # data = 0x00000000
 # size = 4
+
+# Script coroutines on host fibers (src/kl2_scripts.cpp):
+[[midasm_hook]]
+address = 0x825B9148
+name = "kl2_script_wait"
+after_instruction = false
+[[midasm_hook]]
+address = 0x825B9088
+name = "kl2_script_end"
+after_instruction = false
+[[midasm_hook]]
+address = 0x825B8B80
+name = "kl2_script_resume"
+registers = ["r3", "r4"]
+after_instruction = false
