@@ -45,8 +45,16 @@ cmake --build work/linux
 LD_LIBRARY_PATH=deps/rexglue/out/linux-amd64 work/linux/kl2 --game_data_root=/path/to/disc-files
 ```
 
-State: it opens `scenes/KaneAndLynch.zip`, draws the "Buffering" screen and keeps presenting frames, but the count
-stays at 40%. Tested only with software Vulkan (lavapipe), where the GPU thread also sometimes blocks in a wait.
+State, with software Vulkan (lavapipe) only:
+
+- Every run boots, opens `scenes/KaneAndLynch.zip` and presents frames. Runs differ from there: some stay on the
+  "Buffering" screen (up to 40% after a minute), others go past it to a black screen.
+- One run left for several minutes went on to play `Movies/Attract01.bik`. The picture was green, with the video's
+  outlines faintly visible.
+- The log reports texture fetch constants with an "invalid" type on the black screen.
+  `--gpu_allow_invalid_fetch_constants=true` didn't change it in the one short run that reached it.
+- In one run the GPU thread blocked for good in a lavapipe wait while presenting
+  (`MESA_VK_WSI_PRESENT_MODE=immediate` was used after that).
 
 ## Order of work
 

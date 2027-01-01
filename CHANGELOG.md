@@ -3,8 +3,8 @@
 ## Unreleased
 
 - The recompiler gets through the whole of `default.xex` (title ID 534307F8, no title update), and the generated code
-  compiles. Built for Linux, the game boots and shows its "Buffering" loading screen; it doesn't get past it yet.
-  Not built for the PS5 yet.
+  compiles. Built for Linux, the game boots to its "Buffering" loading screen, and some runs get past it to a black screen
+  and a green intro video (docs/PORTING.md). Not built for the PS5 yet.
 - `game/kl2_config.toml`: the one analysis error and a function that was cut in two; setjmp and longjmp in the manifest.
 - `game/kl2_functions.toml`: leaf functions only reached through pointers, which the recompiler's analysis misses.
 - `patches/rexglue-recompiler.patch`: the `ldbrx` instruction, and `vspltw128` with a word index above 3.
