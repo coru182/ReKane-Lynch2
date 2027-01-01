@@ -89,7 +89,7 @@ void sub_825B8F40(PPCContext& ctx, uint8_t* base) {
   } else {
     s = new Script();
     s->fiber = Fiber::Create(kFiberStack, FiberMain, s);
-    REXLOG_DEBUG("scripts: {} fibers", waiting.size() + 1);
+    REXLOG_INFO("scripts: {} fibers", waiting.size() + 1);
   }
   waiting[buffer] = s;
   s->buffer = buffer;

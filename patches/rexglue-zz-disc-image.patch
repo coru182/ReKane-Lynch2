@@ -1,0 +1,396 @@
+The game's files from a disc image (.iso), played from directly (reLynch): --game_data_root may be one. The SDK's disc
+image device mapped the whole image into memory; it reads it now, and checks what the folder tables say.
+
+diff --git a/include/rex/filesystem/devices/disc_image_device.h b/include/rex/filesystem/devices/disc_image_device.h
+index 2183212..81c6086 100644
+--- a/include/rex/filesystem/devices/disc_image_device.h
++++ b/include/rex/filesystem/devices/disc_image_device.h
+@@ -13,9 +13,10 @@
+ 
+ #include <memory>
+ #include <string>
++#include <vector>
+ 
++#include <rex/filesystem.h>
+ #include <rex/filesystem/device.h>
+-#include <rex/memory/mapped_memory.h>
+ 
+ namespace rex::filesystem {
+ 
+@@ -47,7 +48,7 @@ class DiscImageDevice : public Device {
+   uint32_t component_name_max_length() const override { return 255; }
+ 
+   uint32_t total_allocation_units() const override {
+-    return uint32_t(mmap_->size() / sectors_per_allocation_unit() / bytes_per_sector());
++    return uint32_t(disc_info_.host_size / sectors_per_allocation_unit() / bytes_per_sector());
+   }
+   uint32_t available_allocation_units() const override { return 0; }
+   uint32_t sectors_per_allocation_unit() const override { return 1; }
+@@ -65,13 +66,13 @@ class DiscImageDevice : public Device {
+   std::string name_;
+   std::filesystem::path host_path_;
+   std::unique_ptr<Entry> root_entry_;
+-  std::unique_ptr<memory::MappedMemory> mmap_;
++  // reLynch: the image is read, not mapped: 7 to 8 GB of file mapping is more than a PS5 app can count on
++  std::unique_ptr<FileHandle> file_;
+   DiscInfo disc_info_{};
+   uint64_t file_count_ = 0;
+   uint64_t total_file_size_ = 0;
+ 
+   typedef struct {
+-    uint8_t* ptr;
+     size_t size;         // Size (bytes) of total image.
+     size_t game_offset;  // Offset (bytes) of game partition.
+     size_t root_sector;  // Offset (sector) of root.
+@@ -81,9 +82,11 @@ class DiscImageDevice : public Device {
+ 
+   Error Verify(ParseState* state);
+   bool VerifyMagic(ParseState* state, size_t offset);
+-  Error ReadAllEntries(ParseState* state, const uint8_t* root_buffer);
+-  bool ReadEntry(ParseState* state, const uint8_t* buffer, uint16_t entry_ordinal,
+-                 DiscImageEntry* parent);
++  bool ReadAt(size_t offset, void* buffer, size_t length);
++  Error ReadAllEntries(ParseState* state);
++  bool ReadFolder(ParseState* state, size_t offset, size_t length, DiscImageEntry* parent, int depth);
++  bool ReadEntry(ParseState* state, const std::vector<uint8_t>& folder, size_t entry_ordinal, size_t* entries_left,
++                 DiscImageEntry* parent, int depth);
+ };
+ 
+ }  // namespace rex::filesystem
+diff --git a/include/rex/filesystem/devices/disc_image_entry.h b/include/rex/filesystem/devices/disc_image_entry.h
+index 01dfc4a..dda340b 100644
+--- a/include/rex/filesystem/devices/disc_image_entry.h
++++ b/include/rex/filesystem/devices/disc_image_entry.h
+@@ -14,8 +14,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include <rex/filesystem.h>
+ #include <rex/filesystem/entry.h>
+-#include <rex/memory/mapped_memory.h>
+ 
+ namespace rex::filesystem {
+ 
+@@ -24,27 +24,25 @@ class DiscImageDevice;
+ class DiscImageEntry : public Entry {
+  public:
+   DiscImageEntry(Device* device, Entry* parent, const std::string_view path,
+-                 memory::MappedMemory* mmap);
++                 FileHandle* file);
+   ~DiscImageEntry() override;
+ 
+   static std::unique_ptr<DiscImageEntry> Create(Device* device, Entry* parent,
+                                                 const std::string_view name,
+-                                                memory::MappedMemory* mmap);
++                                                FileHandle* file);
+ 
+-  memory::MappedMemory* mmap() const { return mmap_; }
++  FileHandle* file() const { return file_; }
+   size_t data_offset() const { return data_offset_; }
+   size_t data_size() const { return data_size_; }
+ 
+   X_STATUS Open(uint32_t desired_access, File** out_file) override;
+ 
+-  bool can_map() const override { return true; }
+-  std::unique_ptr<memory::MappedMemory> OpenMapped(memory::MappedMemory::Mode mode, size_t offset,
+-                                                   size_t length) override;
++  bool can_map() const override { return false; }
+ 
+  private:
+   friend class DiscImageDevice;
+ 
+-  memory::MappedMemory* mmap_;
++  FileHandle* file_;
+   size_t data_offset_;
+   size_t data_size_;
+ };
+diff --git a/src/filesystem/devices/disc_image_device.cpp b/src/filesystem/devices/disc_image_device.cpp
+index 225f0ac..0edd508 100644
+--- a/src/filesystem/devices/disc_image_device.cpp
++++ b/src/filesystem/devices/disc_image_device.cpp
+@@ -30,30 +30,37 @@ DiscImageDevice::DiscImageDevice(const std::string_view mount_path,
+ DiscImageDevice::~DiscImageDevice() = default;
+ 
+ bool DiscImageDevice::Initialize() {
+-  mmap_ = memory::MappedMemory::Open(host_path_, memory::MappedMemory::Mode::kRead);
+-  if (!mmap_) {
+-    REXFS_ERROR("Disc image could not be mapped");
++  file_ = FileHandle::OpenExisting(host_path_, FileAccess::kGenericRead);
++  std::error_code ec;
++  ParseState state = {};
++  state.size = size_t(std::filesystem::file_size(host_path_, ec));
++  if (!file_ || ec) {
++    REXFS_ERROR("Disc image could not be opened: {}", host_path_.string());
+     return false;
+   }
+ 
+-  ParseState state = {};
+-  state.ptr = mmap_->data();
+-  state.size = mmap_->size();
+   auto result = Verify(&state);
+   if (result != Error::kSuccess) {
+     REXFS_ERROR("Failed to verify disc image header: {}", static_cast<int>(result));
+     return false;
+   }
+ 
+-  result = ReadAllEntries(&state, state.ptr + state.root_offset);
++  result = ReadAllEntries(&state);
+   if (result != Error::kSuccess) {
+     REXFS_ERROR("Failed to read all GDFX entries: {}", static_cast<int>(result));
+     return false;
+   }
++  REXFS_INFO("Disc image: {} files, {} MB, game partition at {:#x}", file_count_, total_file_size_ >> 20,
++             state.game_offset);
+ 
+   return true;
+ }
+ 
++bool DiscImageDevice::ReadAt(size_t offset, void* buffer, size_t length) {
++  size_t read = 0;
++  return file_->Read(offset, buffer, length, &read) && read == length;
++}
++
+ void DiscImageDevice::Dump(string::StringBuffer* string_buffer) {
+   auto global_lock = global_critical_region_.Acquire();
+   root_entry_->Dump(string_buffer, 0);
+@@ -89,7 +96,10 @@ DiscImageDevice::Error DiscImageDevice::Verify(ParseState* state) {
+   if (state->size < state->game_offset + (32 * kXESectorSize)) {
+     return Error::kErrorReadError;
+   }
+-  uint8_t* fs_ptr = state->ptr + state->game_offset + (32 * kXESectorSize);
++  uint8_t fs_ptr[28];
++  if (!ReadAt(state->game_offset + (32 * kXESectorSize), fs_ptr, sizeof(fs_ptr))) {
++    return Error::kErrorReadError;
++  }
+   state->root_sector = memory::load<uint32_t>(fs_ptr + 20);
+   state->root_size = memory::load<uint32_t>(fs_ptr + 24);
+   state->root_offset = state->game_offset + (state->root_sector * kXESectorSize);
+@@ -106,30 +116,46 @@ DiscImageDevice::Error DiscImageDevice::Verify(ParseState* state) {
+ }
+ 
+ bool DiscImageDevice::VerifyMagic(ParseState* state, size_t offset) {
+-  if (offset >= state->size) {
+-    return false;
+-  }
+-
+   // Simple check to see if the given offset contains the magic value.
+-  return std::memcmp(state->ptr + offset, "MICROSOFT*XBOX*MEDIA", 20) == 0;
++  char magic[20];
++  return offset + sizeof(magic) <= state->size && ReadAt(offset, magic, sizeof(magic)) &&
++         std::memcmp(magic, "MICROSOFT*XBOX*MEDIA", sizeof(magic)) == 0;
+ }
+ 
+-DiscImageDevice::Error DiscImageDevice::ReadAllEntries(ParseState* state,
+-                                                       const uint8_t* root_buffer) {
+-  auto root_entry = new DiscImageEntry(this, nullptr, "", mmap_.get());
++DiscImageDevice::Error DiscImageDevice::ReadAllEntries(ParseState* state) {
++  auto root_entry = new DiscImageEntry(this, nullptr, "", file_.get());
+   root_entry->attributes_ = kFileAttributeDirectory;
+   root_entry_ = std::unique_ptr<Entry>(root_entry);
+ 
+-  if (!ReadEntry(state, root_buffer, 0, root_entry)) {
+-    return Error::kErrorOutOfMemory;
++  if (!ReadFolder(state, state->root_offset, state->root_size, root_entry, 0)) {
++    return Error::kErrorDamagedFile;
+   }
+ 
+   return Error::kSuccess;
+ }
+ 
+-bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer, uint16_t entry_ordinal,
+-                                DiscImageEntry* parent) {
+-  const uint8_t* p = buffer + (entry_ordinal * 4);
++// A folder is a table of entries, each naming the two below it in a binary tree by their place in the table.
++bool DiscImageDevice::ReadFolder(ParseState* state, size_t offset, size_t length, DiscImageEntry* parent,
++                                 int depth) {
++  if (depth > 32 || length > 32_MiB || offset > state->size || length > state->size - offset) {
++    return false;
++  }
++  std::vector<uint8_t> folder(length);
++  if (!ReadAt(offset, folder.data(), length)) {
++    return false;
++  }
++  size_t entries_left = length / 14 + 1;  // more than that and the tree goes round in circles
++  return ReadEntry(state, folder, 0, &entries_left, parent, depth);
++}
++
++bool DiscImageDevice::ReadEntry(ParseState* state, const std::vector<uint8_t>& folder, size_t entry_ordinal,
++                                size_t* entries_left, DiscImageEntry* parent, int depth) {
++  const size_t at = entry_ordinal * 4;
++  if (at + 14 > folder.size() || *entries_left == 0) {
++    return false;
++  }
++  --*entries_left;
++  const uint8_t* p = folder.data() + at;
+ 
+   uint16_t node_l = memory::load<uint16_t>(p + 0);
+   uint16_t node_r = memory::load<uint16_t>(p + 2);
+@@ -137,15 +163,21 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer, uint16
+   size_t length = memory::load<uint32_t>(p + 8);
+   uint8_t attributes = memory::load<uint8_t>(p + 12);
+   uint8_t name_length = memory::load<uint8_t>(p + 13);
++  if (node_l == 0xFFFF && node_r == 0xFFFF) {
++    return true;  // padding: an empty folder
++  }
++  if (at + 14 + name_length > folder.size()) {
++    return false;
++  }
+   auto name_buffer = reinterpret_cast<const char*>(p + 14);
+ 
+-  if (node_l && !ReadEntry(state, buffer, node_l, parent)) {
++  if (node_l && !ReadEntry(state, folder, node_l, entries_left, parent, depth)) {
+     return false;
+   }
+ 
+   auto name = std::string(name_buffer, name_length);
+ 
+-  auto entry = DiscImageEntry::Create(this, parent, name, mmap_.get());
++  auto entry = DiscImageEntry::Create(this, parent, name, file_.get());
+   entry->attributes_ = attributes | kFileAttributeReadOnly;
+   entry->size_ = length;
+   entry->allocation_size_ = rex::round_up(length, bytes_per_sector());
+@@ -159,17 +191,9 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer, uint16
+     // Folder.
+     entry->data_offset_ = 0;
+     entry->data_size_ = 0;
+-    if (length) {
+-      // Not a leaf - read in children.
+-      if (state->size < state->game_offset + (sector * kXESectorSize)) {
+-        // Out of bounds read.
+-        return false;
+-      }
+-      // Read child list.
+-      uint8_t* folder_ptr = state->ptr + state->game_offset + (sector * kXESectorSize);
+-      if (!ReadEntry(state, folder_ptr, 0, entry.get())) {
+-        return false;
+-      }
++    if (length && !ReadFolder(state, state->game_offset + (sector * kXESectorSize), length, entry.get(),
++                              depth + 1)) {
++      return false;
+     }
+   } else {
+     // File.
+@@ -183,11 +207,7 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer, uint16
+   parent->children_.emplace_back(std::move(entry));
+ 
+   // Read next file in the list.
+-  if (node_r && !ReadEntry(state, buffer, node_r, parent)) {
+-    return false;
+-  }
+-
+-  return true;
++  return !node_r || ReadEntry(state, folder, node_r, entries_left, parent, depth);
+ }
+ 
+ }  // namespace rex::filesystem
+diff --git a/src/filesystem/devices/disc_image_entry.cpp b/src/filesystem/devices/disc_image_entry.cpp
+index 1986c71..c43d326 100644
+--- a/src/filesystem/devices/disc_image_entry.cpp
++++ b/src/filesystem/devices/disc_image_entry.cpp
+@@ -19,16 +19,16 @@
+ namespace rex::filesystem {
+ 
+ DiscImageEntry::DiscImageEntry(Device* device, Entry* parent, const std::string_view path,
+-                               memory::MappedMemory* mmap)
+-    : Entry(device, parent, path), mmap_(mmap), data_offset_(0), data_size_(0) {}
++                               FileHandle* file)
++    : Entry(device, parent, path), file_(file), data_offset_(0), data_size_(0) {}
+ 
+ DiscImageEntry::~DiscImageEntry() = default;
+ 
+ std::unique_ptr<DiscImageEntry> DiscImageEntry::Create(Device* device, Entry* parent,
+                                                        const std::string_view name,
+-                                                       memory::MappedMemory* mmap) {
++                                                       FileHandle* file) {
+   auto path = rex::string::utf8_join_guest_paths(parent->path(), name);
+-  auto entry = std::make_unique<DiscImageEntry>(device, parent, path, mmap);
++  auto entry = std::make_unique<DiscImageEntry>(device, parent, path, file);
+   return std::move(entry);
+ }
+ 
+@@ -37,16 +37,4 @@ X_STATUS DiscImageEntry::Open(uint32_t desired_access, File** out_file) {
+   return X_STATUS_SUCCESS;
+ }
+ 
+-std::unique_ptr<memory::MappedMemory> DiscImageEntry::OpenMapped(memory::MappedMemory::Mode mode,
+-                                                                 size_t offset, size_t length) {
+-  if (mode != memory::MappedMemory::Mode::kRead) {
+-    // Only allow reads.
+-    return nullptr;
+-  }
+-
+-  size_t real_offset = data_offset_ + offset;
+-  size_t real_length = length ? std::min(length, data_size_) : data_size_;
+-  return mmap_->Slice(real_offset, real_length);
+-}
+-
+ }  // namespace rex::filesystem
+diff --git a/src/filesystem/devices/disc_image_file.cpp b/src/filesystem/devices/disc_image_file.cpp
+index 313c9af..7def7db 100644
+--- a/src/filesystem/devices/disc_image_file.cpp
++++ b/src/filesystem/devices/disc_image_file.cpp
+@@ -32,7 +32,9 @@ X_STATUS DiscImageFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+   }
+   size_t real_offset = entry_->data_offset() + byte_offset;
+   size_t real_length = std::min(buffer.size(), entry_->data_size() - byte_offset);
+-  std::memcpy(buffer.data(), entry_->mmap()->data() + real_offset, real_length);
++  if (!entry_->file()->Read(real_offset, buffer.data(), real_length, &real_length)) {
++    return X_STATUS_UNSUCCESSFUL;  // the image could not be read
++  }
+   *out_bytes_read = real_length;
+   return X_STATUS_SUCCESS;
+ }
+diff --git a/src/system/runtime.cpp b/src/system/runtime.cpp
+index 6a45984..860d487 100644
+--- a/src/system/runtime.cpp
++++ b/src/system/runtime.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <rex/chrono/clock.h>
+ #include <rex/cvar.h>
++#include <rex/filesystem/devices/disc_image_device.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/null_device.h>
+ #include <rex/filesystem/vfs.h>
+@@ -269,10 +270,15 @@ bool Runtime::SetupVfs() {
+ 
+   // Mount game_data_root as \Device\Harddisk0\Partition1
+   auto mount_path = "\\Device\\Harddisk0\\Partition1";
+-  auto device = std::make_unique<rex::filesystem::HostPathDevice>(
+-      mount_path, abs_game_root, !REXCVAR_GET(allow_game_relative_writes));
++  std::unique_ptr<rex::filesystem::Device> device;
++  if (std::filesystem::is_regular_file(abs_game_root)) {
++    device = std::make_unique<rex::filesystem::DiscImageDevice>(mount_path, abs_game_root);
++  } else {
++    device = std::make_unique<rex::filesystem::HostPathDevice>(mount_path, abs_game_root,
++                                                               !REXCVAR_GET(allow_game_relative_writes));
++  }
+   if (!device->Initialize()) {
+-    REXSYS_ERROR("Runtime::SetupVfs: Failed to initialize host path device");
++    REXSYS_ERROR("Runtime::SetupVfs: Failed to initialize the game's files ({})", abs_game_root.string());
+     return false;
+   }
+   if (!file_system_->RegisterDevice(std::move(device))) {
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index 879d710..771e75f 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -251,7 +251,8 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
+     return false;
+   }
+-  if (!std::filesystem::is_directory(game_data_root)) {
++  // reLynch: or a disc image (.iso), which is then played from
++  if (!std::filesystem::exists(game_data_root)) {
+     auto msg = fmt::format("--game_data_root does not exist: {}", game_data_root.string());
+     REXLOG_ERROR("{}", msg);
+     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
+@@ -320,7 +321,7 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+     // --game_data_root is omitted), not the raw paths value -- otherwise a
+     // direct launch fails this pre-check with a bare relative "default.xex".
+     auto xex_host = game_data_root / host_tail;
+-    if (!std::filesystem::is_regular_file(xex_host)) {
++    if (std::filesystem::is_directory(game_data_root) && !std::filesystem::is_regular_file(xex_host)) {
+       auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
+       REXLOG_ERROR("{}", msg);
+       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);

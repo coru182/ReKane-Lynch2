@@ -17,6 +17,9 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <dirent.h>
+#include <strings.h>
 #include <unwind.h>
 
 #include <ps5platform/heap.h>
@@ -61,6 +64,7 @@ extern "C" int relynch_heapcheck_stats(uint64_t* allocations, uint64_t* scans, u
 // this build's ID (build-ps5.sh writes it: commit and time), in the log and crash.txt
 extern "C" const char relynch_build_id[];
 extern "C" const char relynch_version[];
+extern "C" int sceSystemServiceHideSplashScreen(void);
 extern "C" int sceKernelSendNotificationRequest(int device, void* request, size_t size, int blocking);
 // a PS5 notification
 extern "C" void relynch_notify(const char* text) {
@@ -126,11 +130,20 @@ class PS5Window final : public Window {
     if (context.window() == this) context.SetWindow(nullptr);
   }
 
+  // With a pic1.dds the console shows it over the app until the app asks it not to: once there is a picture under it
+  void HideSplash() {
+    if (splash_tries_ == 0) return;
+    const int result = sceSystemServiceHideSplashScreen();
+    splash_tries_ = result == 0 ? 0 : splash_tries_ - 1;
+    if (splash_tries_ == 0) REXLOG_INFO("reLynch: start-up picture hidden ({:#x})", uint32_t(result));
+  }
+
   // From the UI loop: paint when the presenter has asked for it
   void PaintIfRequested() {
     if (paint_requested_.exchange(false)) {
       OnPaint(true);
       paints_++;
+      HideSplash();
     }
   }
   uint32_t TakePaints() { return paints_.exchange(0); }
@@ -171,6 +184,7 @@ class PS5Window final : public Window {
  private:
   std::atomic<bool> paint_requested_{false};
   std::atomic<uint32_t> paints_{0};
+  int splash_tries_ = 60;
 };
 
 void PS5WindowedAppContext::RunMainLoop() {
@@ -280,10 +294,33 @@ extern "C" [[noreturn]] void __wrap_abort(void) {
   __real_abort();
 }
 
+// Where the game is: extracted into kGameDir, or else the disc image (.iso) copied to /data/relynch or into kGameDir,
+// which the app plays from directly. Empty: neither is there.
+static std::string FindGame() {
+  if (access((std::string(kGameDir) + "/default.xex").c_str(), F_OK) == 0) return kGameDir;
+  for (const char* folder : {kDataDir, kGameDir}) {
+    DIR* dir = opendir(folder);
+    if (!dir) continue;
+    std::string found;
+    while (const dirent* entry = readdir(dir)) {
+      const size_t length = strlen(entry->d_name);
+      // not the hidden files a Mac leaves ("._kl2.iso")
+      if (length > 4 && entry->d_name[0] != '.' && strcasecmp(entry->d_name + length - 4, ".iso") == 0) {
+        found = std::string(folder) + "/" + entry->d_name;
+        break;
+      }
+    }
+    closedir(dir);
+    if (!found.empty()) return found;
+  }
+  return {};
+}
+
 // For a start that failed: says why, again every 30 s, until the user closes the app. Leaving main instead ends in the
 // console's error screen (a crash while half of the app is taken down), which hides the reason.
 [[noreturn]] static void StopHere(const char* text) {
   rex::ShutdownLogging();
+  sceSystemServiceHideSplashScreen();
   for (;;) {
     relynch_notify(text);
     sleep(30);
@@ -295,8 +332,9 @@ extern "C" int main(int argc, char** argv) {
   mkdir(kUserDir, 0777);
   // the app's own folders, before any setting the player put in kl2.toml (it may still change them)
   setenv("HOME", kDataDir, 1);
+  const std::string game = FindGame();
   std::vector<std::string> args_storage = {argc > 0 && argv[0] ? argv[0] : "relynch",
-                                           std::string("--game_data_root=") + kGameDir,
+                                           "--game_data_root=" + (game.empty() ? std::string(kGameDir) : game),
                                            std::string("--user_data_root=") + kUserDir,
                                            std::string("--log_file=") + kLogFile,
                                            // written out every second, so a stall or crash leaves the last lines
@@ -318,7 +356,8 @@ extern "C" int main(int argc, char** argv) {
   auto remaining = rex::cvar::Init(int(args.size() - 1), args.data());
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();
-  REXLOG_INFO("reLynch {}: starting (game files in {}, saves and settings in {})", relynch_version, kGameDir, kUserDir);
+  REXLOG_INFO("reLynch {}: starting (game in {}, saves and settings in {})", relynch_version,
+              game.empty() ? "no place yet" : game, kUserDir);
   {
     uint64_t allocations, scans, checked, live, kept;
     if (relynch_heapcheck_stats(&allocations, &scans, &checked, &live, &kept)) {
@@ -328,10 +367,10 @@ extern "C" int main(int argc, char** argv) {
     }
   }
 
-  if (access((std::string(kGameDir) + "/default.xex").c_str(), F_OK) != 0) {
-    REXLOG_ERROR("reLynch: no {}/default.xex: the game's extracted files go in {}", kGameDir, kGameDir);
-    StopHere("reLynch needs the game's extracted files (default.xex and the rest) in /data/relynch/game. Close it, "
-             "copy them and start it again.");
+  if (game.empty()) {
+    REXLOG_ERROR("reLynch: no disc image (.iso) in {} and no {}/default.xex", kDataDir, kGameDir);
+    StopHere("reLynch needs your Kane & Lynch 2 disc image. Close it, copy the .iso to /data/relynch and start it "
+             "again.");
   }
 
   int result;

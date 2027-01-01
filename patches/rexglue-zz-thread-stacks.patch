@@ -1,0 +1,75 @@
+Smaller host stacks for the game's threads, and none kept by threads that ended (reLynch). With 16 MB each the PS5 ran out
+of memory for stacks when Kane & Lynch 2 had started about fifteen: two of its threads were never created, and it stayed at
+"Buffering 39%".
+
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 75bc8f8..bd37a6e 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -630,11 +630,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
+         return false;
+       }
+     }
+-    if (pthread_create(&thread_, &attr, ThreadStartRoutine, start_data) != 0) {
++    const int result = pthread_create(&thread_, &attr, ThreadStartRoutine, start_data);
++    if (result != 0) {
++      REXSYS_ERROR("pthread_create failed ({}) for a stack of {} KB", result, params.stack_size / 1024);
+       pthread_attr_destroy(&attr);
++      thread_ = 0;
+       return false;
+     }
+     pthread_attr_destroy(&attr);
++    created_ = true;
+     return true;
+   }
+ 
+@@ -656,6 +660,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     // Match Canary/Edge behavior.
+     // Force-cancel/join from the condition destructor can self-join/crash
+     // depending on shutdown ordering, so threads must be stopped explicitly.
++    // reLynch: but a thread nobody joined keeps its stack for good unless it is detached.
++    if (created_ && !joined_) pthread_detach(thread_);
+   }
+ 
+   bool Signal() override { return true; }
+@@ -949,12 +955,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
+   static void* ThreadStartRoutine(void* parameter);
+   inline bool signaled() const override { return signaled_; }
+   inline void post_execution() override {
+-    if (thread_) {
++    if (thread_ && !joined_) {
+       pthread_join(thread_, nullptr);
++      joined_ = true;
++      sem_destroy(&suspend_sem_);
+     }
+-    sem_destroy(&suspend_sem_);
+   }
+   pthread_t thread_;
++  bool created_ = false;  // by Initialize (not a thread that was there already)
++  bool joined_ = false;
+   bool signaled_;
+   int exit_code_;
+   State state_;             // Protected by state_mutex_
+diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
+index db31ff4..8d143ee 100644
+--- a/src/system/xthread.cpp
++++ b/src/system/xthread.cpp
+@@ -420,7 +420,17 @@ X_STATUS XThread::Create() {
+   RetainHandle();
+ 
+   rex::thread::Thread::CreationParameters params;
+-  params.stack_size = 16_MiB;  // Allocate a big host stack.
++  // reLynch: 16 MB each was more than the PS5 has for thread stacks (memory that is all there from the start, where other
++  // systems only back the pages a thread touches): Kane & Lynch 2 ran out of it while it started. Host frames are larger
++  // than the guest's, so 4 times the guest's stack, within 2 and 8 MB. The host's own threads keep their 16 MB (the GPU
++  // thread compiles shaders).
++  params.stack_size = is_guest_thread()
++                          ? std::clamp<size_t>(size_t(creation_params_.stack_size) * 4, 2_MiB, 8_MiB)
++                          : 16_MiB;
++  if (is_guest_thread()) {
++    REXSYS_INFO("thread {}: stack of {} KB for the guest's {} KB", thread_id_, params.stack_size / 1024,
++                creation_params_.stack_size / 1024);
++  }
+   params.create_suspended = true;
+   thread_ = rex::thread::Thread::Create(params, [this]() {
+     rex::initialize_seh_thread();
