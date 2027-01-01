@@ -3,11 +3,14 @@
 ## Unreleased
 
 - The recompiler gets through the whole of `default.xex` (title ID 534307F8, no title update), and the generated code
-  compiles. Built for Linux, the game boots to its "Buffering" loading screen, and some runs get past it to a black screen
-  and a green intro video (docs/PORTING.md). Not built for the PS5 yet.
+  compiles. Built for Linux, the game boots to its main menu with the right picture, and the
+  menus answer to the controller. Some runs stay at the "Buffering" loading screen (docs/PORTING.md). Not built for the PS5
+  yet.
 - `game/kl2_config.toml`: the one analysis error and a function that was cut in two; setjmp and longjmp in the manifest.
 - `game/kl2_functions.toml`: leaf functions only reached through pointers, which the recompiler's analysis misses.
 - `patches/rexglue-recompiler.patch`: the `ldbrx` instruction, and `vspltw128` with a word index above 3.
+- `patches/rexglue-graphics.patch`: textures with a level-of-detail bias were drawn 64 times too dark, because the shader
+  translator took the texture's exponent bias from the wrong word of its fetch constant. It made the whole game black.
 
 ## 0.0.1 (2026-12-13)
 

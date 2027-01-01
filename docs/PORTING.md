@@ -47,12 +47,11 @@ LD_LIBRARY_PATH=deps/rexglue/out/linux-amd64 work/linux/kl2 --game_data_root=/pa
 
 State, with software Vulkan (lavapipe) only:
 
-- Every run boots, opens `scenes/KaneAndLynch.zip` and presents frames. Runs differ from there: some stay on the
-  "Buffering" screen (up to 40% after a minute), others go past it to a black screen.
-- One run left for several minutes went on to play `Movies/Attract01.bik`. The picture was green, with the video's
-  outlines faintly visible.
-- The log reports texture fetch constants with an "invalid" type on the black screen.
-  `--gpu_allow_invalid_fetch_constants=true` didn't change it in the one short run that reached it.
+- The game boots, opens `scenes/KaneAndLynch.zip` and gets to its main menu with the right picture; pressing Start
+  creates the save, and the menus answer. Some runs stay on the "Buffering" screen (40%) instead.
+- The picture was all black until `patches/rexglue-graphics.patch`: the SPIR-V shader translator took the exponent bias of
+  a texture from word 4 of its fetch constant (the LOD bias) instead of word 3. This game sets a LOD bias of -11/32 on
+  almost every texture, which read as 2^-6.
 - In one run the GPU thread blocked for good in a lavapipe wait while presenting
   (`MESA_VK_WSI_PRESENT_MODE=immediate` was used after that).
 
