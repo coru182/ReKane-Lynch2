@@ -17,11 +17,15 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <dirent.h>
+#include <strings.h>
 #include <unwind.h>
 
 #include <ps5platform/heap.h>
 
 #include <rex/chrono/clock.h>
+#include <rex/graphics/relynch_perf.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ui/surface_ps5.h>
@@ -61,6 +65,7 @@ extern "C" int relynch_heapcheck_stats(uint64_t* allocations, uint64_t* scans, u
 // this build's ID (build-ps5.sh writes it: commit and time), in the log and crash.txt
 extern "C" const char relynch_build_id[];
 extern "C" const char relynch_version[];
+extern "C" int sceSystemServiceHideSplashScreen(void);
 extern "C" int sceKernelSendNotificationRequest(int device, void* request, size_t size, int blocking);
 // a PS5 notification
 extern "C" void relynch_notify(const char* text) {
@@ -126,11 +131,20 @@ class PS5Window final : public Window {
     if (context.window() == this) context.SetWindow(nullptr);
   }
 
+  // With a pic1.dds the console shows it over the app until the app asks it not to: once there is a picture under it
+  void HideSplash() {
+    if (splash_tries_ == 0) return;
+    const int result = sceSystemServiceHideSplashScreen();
+    splash_tries_ = result == 0 ? 0 : splash_tries_ - 1;
+    if (splash_tries_ == 0) REXLOG_INFO("reLynch: start-up picture hidden ({:#x})", uint32_t(result));
+  }
+
   // From the UI loop: paint when the presenter has asked for it
   void PaintIfRequested() {
     if (paint_requested_.exchange(false)) {
       OnPaint(true);
       paints_++;
+      HideSplash();
     }
   }
   uint32_t TakePaints() { return paints_.exchange(0); }
@@ -171,7 +185,40 @@ class PS5Window final : public Window {
  private:
   std::atomic<bool> paint_requested_{false};
   std::atomic<uint32_t> paints_{0};
+  int splash_tries_ = 60;
 };
+
+// The last 10 s of the GPU command thread and the GPU, per frame (patches/rexglue-perf.patch): tells a frame rate held
+// back by the game's own code (the GPU thread idle), by the command thread or by the GPU.
+static void ReportPerf() {
+  auto& c = rex::graphics::relynch_perf::g_counters;
+  const auto take = [](auto& counter) { return counter.exchange(0, std::memory_order_relaxed); };
+  static uint64_t last = rex::graphics::relynch_perf::Now();
+  const uint64_t now = rex::graphics::relynch_perf::Now();
+  const double seconds = double(now - last) / 1e9;
+  last = now;
+  const uint32_t swaps = take(c.swaps), pipelines = take(c.pipelines), gpu_samples = take(c.gpu_samples);
+  const double frames = swaps ? double(swaps) : 1.0;
+  const auto ms = [&](auto& counter) { return double(take(counter)) / 1e6 / frames; };
+  const auto each = [&](auto& counter) { return double(take(counter)) / frames; };
+  const double idle = ms(c.idle_ns), throttle = ms(c.throttle_ns), vblank = ms(c.reg_wait_ns), fence = ms(c.fence_ns);
+  const double pipeline_ms = double(take(c.pipeline_ns)) / 1e6, gpu = ms(c.gpu_ns), query = ms(c.query_ns);
+  const double draw = ms(c.draw_ns), bind = ms(c.bind_ns), copy = ms(c.copy_ns), record = ms(c.record_ns);
+  const double submit = ms(c.submit_ns), swap = ms(c.swap_ns);
+  const double draws = each(c.draws), copies = each(c.copies), submissions = each(c.submissions);
+  const double queries = each(c.queries), drains = each(c.drains), written = each(c.set_writes);
+  take(c.set_reuses);
+  REXLOG_INFO(
+      "reLynch perf: {:.1f} frames a second | ms per frame: GPU {}, GPU thread's waits: for the game {:.1f}, throttle "
+      "{:.1f}, registers {:.1f}, GPU {:.1f} | {} pipelines built in {:.0f} ms",
+      seconds > 0 ? double(swaps) / seconds : 0.0, gpu_samples ? fmt::format("{:.1f}", gpu) : std::string("?"), idle,
+      throttle, vblank, fence, pipelines, pipeline_ms);
+  REXLOG_INFO(
+      "reLynch perf: GPU thread's work, ms per frame: draws {:.1f} (bindings {:.1f}), copies {:.1f}, queries {:.1f}, "
+      "recording {:.1f}, submits {:.1f}, swap {:.1f} | per frame: {:.0f} draws, {:.0f} copies, {:.1f} submits, {:.1f} "
+      "queries, {:.0f} drains, {:.0f} texture sets",
+      draw, bind, copy, query, record, submit, swap, draws, copies, submissions, queries, drains, written);
+}
 
 void PS5WindowedAppContext::RunMainLoop() {
   // every 10 s the log says how many pictures went to the screen, for telling a stall from a black picture
@@ -202,6 +249,7 @@ void PS5WindowedAppContext::RunMainLoop() {
         REXLOG_INFO("reLynch: {} memory faults handled in the last 10 s", faults_now - faults_start);
         faults_start = faults_now;
       }
+      ReportPerf();
       uint64_t allocations, scans, checked, live, kept;
       if (relynch_heapcheck_stats(&allocations, &scans, &checked, &live, &kept)) {
         REXLOG_INFO("reLynch: heap check: {} allocations, {} live; {} scans, the last of {} blocks; {} MB kept back",
@@ -280,10 +328,33 @@ extern "C" [[noreturn]] void __wrap_abort(void) {
   __real_abort();
 }
 
+// Where the game is: extracted into kGameDir, or else the disc image (.iso) copied to /data/relynch or into kGameDir,
+// which the app plays from directly. Empty: neither is there.
+static std::string FindGame() {
+  if (access((std::string(kGameDir) + "/default.xex").c_str(), F_OK) == 0) return kGameDir;
+  for (const char* folder : {kDataDir, kGameDir}) {
+    DIR* dir = opendir(folder);
+    if (!dir) continue;
+    std::string found;
+    while (const dirent* entry = readdir(dir)) {
+      const size_t length = strlen(entry->d_name);
+      // not the hidden files a Mac leaves ("._kl2.iso")
+      if (length > 4 && entry->d_name[0] != '.' && strcasecmp(entry->d_name + length - 4, ".iso") == 0) {
+        found = std::string(folder) + "/" + entry->d_name;
+        break;
+      }
+    }
+    closedir(dir);
+    if (!found.empty()) return found;
+  }
+  return {};
+}
+
 // For a start that failed: says why, again every 30 s, until the user closes the app. Leaving main instead ends in the
 // console's error screen (a crash while half of the app is taken down), which hides the reason.
 [[noreturn]] static void StopHere(const char* text) {
   rex::ShutdownLogging();
+  sceSystemServiceHideSplashScreen();
   for (;;) {
     relynch_notify(text);
     sleep(30);
@@ -295,8 +366,9 @@ extern "C" int main(int argc, char** argv) {
   mkdir(kUserDir, 0777);
   // the app's own folders, before any setting the player put in kl2.toml (it may still change them)
   setenv("HOME", kDataDir, 1);
+  const std::string game = FindGame();
   std::vector<std::string> args_storage = {argc > 0 && argv[0] ? argv[0] : "relynch",
-                                           std::string("--game_data_root=") + kGameDir,
+                                           "--game_data_root=" + (game.empty() ? std::string(kGameDir) : game),
                                            std::string("--user_data_root=") + kUserDir,
                                            std::string("--log_file=") + kLogFile,
                                            // written out every second, so a stall or crash leaves the last lines
@@ -318,7 +390,8 @@ extern "C" int main(int argc, char** argv) {
   auto remaining = rex::cvar::Init(int(args.size() - 1), args.data());
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();
-  REXLOG_INFO("reLynch {}: starting (game files in {}, saves and settings in {})", relynch_version, kGameDir, kUserDir);
+  REXLOG_INFO("reLynch {}: starting (game in {}, saves and settings in {})", relynch_version,
+              game.empty() ? "no place yet" : game, kUserDir);
   {
     uint64_t allocations, scans, checked, live, kept;
     if (relynch_heapcheck_stats(&allocations, &scans, &checked, &live, &kept)) {
@@ -328,10 +401,10 @@ extern "C" int main(int argc, char** argv) {
     }
   }
 
-  if (access((std::string(kGameDir) + "/default.xex").c_str(), F_OK) != 0) {
-    REXLOG_ERROR("reLynch: no {}/default.xex: the game's extracted files go in {}", kGameDir, kGameDir);
-    StopHere("reLynch needs the game's extracted files (default.xex and the rest) in /data/relynch/game. Close it, "
-             "copy them and start it again.");
+  if (game.empty()) {
+    REXLOG_ERROR("reLynch: no disc image (.iso) in {} and no {}/default.xex", kDataDir, kGameDir);
+    StopHere("reLynch needs your Kane & Lynch 2 disc image. Close it, copy the .iso to /data/relynch and start it "
+             "again.");
   }
 
   int result;

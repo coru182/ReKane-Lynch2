@@ -25,7 +25,8 @@ the 360's four controllers, one for each PS5 user (or guest) signed in on the co
 ## Requirements (once it runs)
 
 - A PS5 that runs homebrew, with [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) and an FTP server.
-- Your own Kane & Lynch 2: Dog Days Xbox 360 disc, dumped to an ISO and extracted (`default.xex` and the rest).
+- Your own Kane & Lynch 2: Dog Days Xbox 360 disc, dumped to an ISO. The console plays from the ISO copied to
+  `/data/relynch/`; only building the app needs it extracted (`default.xex` and the rest).
 - A second controller, and a second PS5 user or guest signed in, for co-op.
 
 ## Getting the game files

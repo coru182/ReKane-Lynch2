@@ -11,8 +11,9 @@ Install
 1. Unzip PPSA99072-<version>.zip on your computer. You get a folder named PPSA99072.
 2. Copy the whole PPSA99072 folder to /data/homebrew/ on the PS5 (ps5upload or FTP).
    ShadowMountPlus adds a "reLynch" tile to the home screen (give it about 30 seconds).
-3. Create the folder /data/relynch/game/ and copy the files extracted from your disc image into it
-   (default.xex and everything next to it).
+3. Create the folder /data/relynch/ and copy your disc image (the .iso) into it. The game plays from it directly:
+   keep it there. (Or copy the files extracted from it into /data/relynch/game/, default.xex and everything next
+   to it, and no .iso is needed.)
 4. Start the reLynch tile. A log is written to /data/relynch/log.txt.
 
 Co-op (split-screen)
